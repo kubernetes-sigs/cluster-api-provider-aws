@@ -4,6 +4,15 @@ Below is a collection of conventions, guidlines and general tips for writing cod
 
 ## API Definitions
 
+### Follow Upstream Kubernetes API Guidelines
+
+When adding or modifying API types, follow the upstream Kubernetes API guidelines:
+
+* [API Conventions](https://github.com/kubernetes/community/blob/main/contributors/devel/sig-architecture/api-conventions.md)
+* [Changing the API](https://github.com/kubernetes/community/blob/main/contributors/devel/sig-architecture/api_changes.md)
+
+Run `make lint-api` to validate API definitions with the Kubernetes API linter (`golangci-lint-kal`, configured in `.golangci-kal.yml`).
+
 ### Don't Expose 3rd Party Package Types
 
 When adding new or modifying API types don't expose 3rd party package types/enums via the CAPA API definitions. Instead create our own versions and where provide mapping functions.
