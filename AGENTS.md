@@ -20,7 +20,7 @@ oversight, quality, transparency, DCO sign-off).
 ### Code
 
 - Add unit tests for every change. Major new features also need new e2e tests.
-- `make lint` and `make test` must be clean before handoff.
+- `make lint`, `make lint-api`, and `make test` must be clean before handoff.
 - Do not manually edit generated files. Regenerate with `make generate`.
   Generated files include `zz_generated.*.go`, CRDs under `config/crd/bases/`,
   RBAC under `config/rbac/`, and anything else emitted by `make generate`.
@@ -28,6 +28,10 @@ oversight, quality, transparency, DCO sign-off).
   fields to it. When a `v1beta2` field is added or changed, update the
   corresponding conversion in `api/v1beta1/*_conversion.go` (and the equivalent
   under `bootstrap/eks/api/v1beta1/` or `controlplane/eks/api/v1beta1/`).
+- Follow upstream Kubernetes API guidelines when adding or modifying APIs
+  (verified by `make lint-api`):
+  - [API Conventions](https://github.com/kubernetes/community/blob/main/contributors/devel/sig-architecture/api-conventions.md)
+  - [Changing the API](https://github.com/kubernetes/community/blob/main/contributors/devel/sig-architecture/api_changes.md)
 - Do not update the Go version, Kubernetes, or controller-runtime dependencies
   in `go.mod`.
 - Follow the existing "scopes and services" pattern (see
@@ -115,6 +119,7 @@ make test              # unit tests
 make test-e2e          # full e2e suite (slow; requires AWS credentials)
 make test-e2e-eks      # EKS-only e2e suite
 make lint              # golangci-lint
+make lint-api          # Kubernetes API linter (golangci-lint-kal)
 ```
 
 ### Generate
@@ -128,7 +133,7 @@ make generate          # regenerate CRDs, deepcopy, conversions, RBAC, mocks
 Before declaring a task done, run and pass:
 
 ```bash
-make generate && make lint && make test
+make generate && make lint && make lint-api && make test
 ```
 
 Then sanity-check:
