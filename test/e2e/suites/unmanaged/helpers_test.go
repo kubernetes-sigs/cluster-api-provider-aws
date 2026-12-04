@@ -392,8 +392,8 @@ func terminateInstance(instanceID string) {
 func assertNitroEnclaveEnabled(ctx context.Context, clusterName string) {
 	ginkgo.By(fmt.Sprintf("Verifying Nitro Enclave enabled on instances in cluster: %s", clusterName))
 	ec2Client := ec2.NewFromConfig(*e2eCtx.AWSSession)
-	// Filter only worker (node) instances — control plane uses AWSMachineTemplate, not AWSLaunchTemplate,
-	// so enclaveOptions does not apply to it.
+	// Filter only worker (node) instances — this flavor enables enclaveOptions on the machine pool
+	// launch template only, not on the control plane AWSMachineTemplate.
 	input := &ec2.DescribeInstancesInput{
 		Filters: []types.Filter{
 			{

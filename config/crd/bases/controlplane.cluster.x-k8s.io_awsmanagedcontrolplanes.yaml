@@ -1323,6 +1323,14 @@ spec:
                     description: Specifies whether enhanced networking with ENA is
                       enabled.
                     type: boolean
+                  enclaveOptions:
+                    description: EnclaveOptions defines the options for Nitro Enclave
+                      support on the instance.
+                    properties:
+                      enabled:
+                        description: Enabled enables the instance for AWS Nitro Enclaves.
+                        type: boolean
+                    type: object
                   hostAffinity:
                     description: |-
                       HostAffinity specifies the dedicated host affinity setting for the instance.
@@ -3841,6 +3849,14 @@ spec:
                     description: Specifies whether enhanced networking with ENA is
                       enabled.
                     type: boolean
+                  enclaveOptions:
+                    description: EnclaveOptions defines the options for Nitro Enclave
+                      support on the instance.
+                    properties:
+                      enabled:
+                        description: Enabled enables the instance for AWS Nitro Enclaves.
+                        type: boolean
+                    type: object
                   hostAffinity:
                     description: |-
                       HostAffinity specifies the dedicated host affinity setting for the instance.
