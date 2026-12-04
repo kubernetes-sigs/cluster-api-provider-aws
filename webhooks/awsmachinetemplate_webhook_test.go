@@ -478,6 +478,66 @@ func TestAWSMachineTemplateValidateCreate(t *testing.T) {
 			},
 			wantError: true,
 		},
+		{
+			name: "error when Nitro Enclaves and AMD SEV-SNP are both enabled",
+			inputTemplate: &infrav1.AWSMachineTemplate{
+				ObjectMeta: metav1.ObjectMeta{},
+				Spec: infrav1.AWSMachineTemplateSpec{
+					Template: infrav1.AWSMachineTemplateResource{
+						Spec: infrav1.AWSMachineSpec{
+							InstanceType: "test",
+							EnclaveOptions: &infrav1.EnclaveOptions{
+								Enabled: aws.Bool(true),
+							},
+							CPUOptions: infrav1.CPUOptions{
+								ConfidentialCompute: infrav1.AWSConfidentialComputePolicySEVSNP,
+							},
+						},
+					},
+				},
+			},
+			wantError: true,
+		},
+		{
+			name: "Nitro Enclaves enabled with AMD SEV-SNP disabled is allowed",
+			inputTemplate: &infrav1.AWSMachineTemplate{
+				ObjectMeta: metav1.ObjectMeta{},
+				Spec: infrav1.AWSMachineTemplateSpec{
+					Template: infrav1.AWSMachineTemplateResource{
+						Spec: infrav1.AWSMachineSpec{
+							InstanceType: "test",
+							EnclaveOptions: &infrav1.EnclaveOptions{
+								Enabled: aws.Bool(true),
+							},
+							CPUOptions: infrav1.CPUOptions{
+								ConfidentialCompute: infrav1.AWSConfidentialComputePolicyDisabled,
+							},
+						},
+					},
+				},
+			},
+			wantError: false,
+		},
+		{
+			name: "Nitro Enclaves disabled with AMD SEV-SNP enabled is allowed",
+			inputTemplate: &infrav1.AWSMachineTemplate{
+				ObjectMeta: metav1.ObjectMeta{},
+				Spec: infrav1.AWSMachineTemplateSpec{
+					Template: infrav1.AWSMachineTemplateResource{
+						Spec: infrav1.AWSMachineSpec{
+							InstanceType: "test",
+							EnclaveOptions: &infrav1.EnclaveOptions{
+								Enabled: aws.Bool(false),
+							},
+							CPUOptions: infrav1.CPUOptions{
+								ConfidentialCompute: infrav1.AWSConfidentialComputePolicySEVSNP,
+							},
+						},
+					},
+				},
+			},
+			wantError: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

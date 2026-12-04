@@ -22801,6 +22801,20 @@ When omitted, this means no opinion and the AWS platform is left to choose a rea
 </tr>
 <tr>
 <td>
+<code>enclaveOptions</code><br/>
+<em>
+<a href="#infrastructure.cluster.x-k8s.io/v1beta2.EnclaveOptions">
+EnclaveOptions
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>EnclaveOptions defines the options for Nitro Enclave support on the instance.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>additionalTags</code><br/>
 <em>
 <a href="#infrastructure.cluster.x-k8s.io/v1beta2.Tags">
@@ -23372,6 +23386,20 @@ CPUOptions
 <em>(Optional)</em>
 <p>CPUOptions defines CPU-related settings for the instance, including the confidential computing policy.
 When omitted, this means no opinion and the AWS platform is left to choose a reasonable default.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>enclaveOptions</code><br/>
+<em>
+<a href="#infrastructure.cluster.x-k8s.io/v1beta2.EnclaveOptions">
+EnclaveOptions
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>EnclaveOptions defines the options for Nitro Enclave support on the instance.</p>
 </td>
 </tr>
 <tr>
@@ -24184,6 +24212,20 @@ CPUOptions
 <em>(Optional)</em>
 <p>CPUOptions defines CPU-related settings for the instance, including the confidential computing policy.
 When omitted, this means no opinion and the AWS platform is left to choose a reasonable default.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>enclaveOptions</code><br/>
+<em>
+<a href="#infrastructure.cluster.x-k8s.io/v1beta2.EnclaveOptions">
+EnclaveOptions
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>EnclaveOptions defines the options for Nitro Enclave support on the instance.</p>
 </td>
 </tr>
 <tr>
@@ -26267,7 +26309,7 @@ IPv4 limit, the address will be claimed from Amazon-pool (default).</p>
 <h3 id="infrastructure.cluster.x-k8s.io/v1beta2.EnclaveOptions">EnclaveOptions
 </h3>
 <p>
-(<em>Appears on:</em><a href="#infrastructure.cluster.x-k8s.io/v1beta2.AWSLaunchTemplate">AWSLaunchTemplate</a>)
+(<em>Appears on:</em><a href="#infrastructure.cluster.x-k8s.io/v1beta2.AWSMachineSpec">AWSMachineSpec</a>, <a href="#infrastructure.cluster.x-k8s.io/v1beta2.Instance">Instance</a>, <a href="#infrastructure.cluster.x-k8s.io/v1beta2.AWSLaunchTemplate">AWSLaunchTemplate</a>)
 </p>
 <p>
 <p>EnclaveOptions defines the options for Nitro Enclave support on the instance.</p>
@@ -27301,6 +27343,20 @@ CPUOptions
 <em>(Optional)</em>
 <p>CPUOptions defines CPU-related settings for the instance, including the confidential computing policy.
 When omitted, this means no opinion and the AWS platform is left to choose a reasonable default.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>enclaveOptions</code><br/>
+<em>
+<a href="#infrastructure.cluster.x-k8s.io/v1beta2.EnclaveOptions">
+EnclaveOptions
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>EnclaveOptions defines the options for Nitro Enclave support on the instance.</p>
 </td>
 </tr>
 </tbody>
