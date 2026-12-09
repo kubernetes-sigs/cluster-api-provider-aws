@@ -523,6 +523,181 @@ func TestReconcileClusterVersion(t *testing.T) {
 	}
 }
 
+func TestReconcileClusterOwnership(t *testing.T) {
+	clusterName := "capi-cluster"
+	eksClusterName := "ns_eks-cluster"
+	tests := []struct {
+		name        string
+		tags        map[string]string
+		expectError bool
+	}{
+		{
+			name:        "existing cluster without an ownership tag is not adopted",
+			tags:        map[string]string{"unrelated": "value"},
+			expectError: true,
+		},
+		{
+			name:        "existing cluster with no tags is not adopted",
+			expectError: true,
+		},
+		{
+			name: "existing cluster tagged with the EKS cluster name is reconciled",
+			tags: map[string]string{infrav1.ClusterAWSCloudProviderTagKey(eksClusterName): string(infrav1.ResourceLifecycleOwned)},
+		},
+		{
+			name: "existing cluster tagged with the Cluster name is reconciled",
+			tags: map[string]string{infrav1.ClusterAWSCloudProviderTagKey(clusterName): string(infrav1.ResourceLifecycleOwned)},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			mockControl := gomock.NewController(t)
+			defer mockControl.Finish()
+
+			eksMock := mock_eksiface.NewMockEKSAPI(mockControl)
+
+			controlPlane := &ekscontrolplanev1.AWSManagedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "ns",
+					Name:      clusterName,
+				},
+				Spec: ekscontrolplanev1.AWSManagedControlPlaneSpec{
+					EKSClusterName: eksClusterName,
+				},
+			}
+			scheme := runtime.NewScheme()
+			_ = infrav1.AddToScheme(scheme)
+			_ = ekscontrolplanev1.AddToScheme(scheme)
+			client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(controlPlane).WithStatusSubresource(controlPlane).Build()
+			scope, err := scope.NewManagedControlPlaneScope(scope.ManagedControlPlaneScopeParams{
+				Client: client,
+				Cluster: &clusterv1.Cluster{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "ns",
+						Name:      clusterName,
+					},
+				},
+				ControlPlane: controlPlane,
+			})
+			g.Expect(err).To(BeNil())
+
+			// A deleting cluster is not ready, so reconcileCluster returns after the ownership
+			// check and setting status, without further EKS calls.
+			eksMock.EXPECT().
+				DescribeCluster(gomock.Eq(context.TODO()), gomock.Eq(&eks.DescribeClusterInput{Name: aws.String(eksClusterName)})).
+				Return(&eks.DescribeClusterOutput{
+					Cluster: &ekstypes.Cluster{
+						Name:   aws.String(eksClusterName),
+						Status: ekstypes.ClusterStatusDeleting,
+						Tags:   tc.tags,
+					},
+				}, nil)
+
+			s := NewService(scope)
+			s.EKSClient = eksMock
+
+			err = s.reconcileCluster(context.TODO())
+			if tc.expectError {
+				g.Expect(err).To(MatchError(ContainSubstring("must have a tag with key")))
+				return
+			}
+			g.Expect(err).To(BeNil())
+		})
+	}
+}
+
+func TestDeleteClusterOwnership(t *testing.T) {
+	clusterName := "capi-cluster"
+	eksClusterName := "ns_eks-cluster"
+	tests := []struct {
+		name         string
+		tags         map[string]string
+		expectDelete bool
+	}{
+		{
+			name: "existing cluster without an ownership tag is not deleted",
+			tags: map[string]string{"unrelated": "value"},
+		},
+		{
+			name: "existing cluster with no tags is not deleted",
+		},
+		{
+			name:         "existing cluster tagged with the EKS cluster name is deleted",
+			tags:         map[string]string{infrav1.ClusterAWSCloudProviderTagKey(eksClusterName): string(infrav1.ResourceLifecycleOwned)},
+			expectDelete: true,
+		},
+		{
+			name:         "existing cluster tagged with the Cluster name is deleted",
+			tags:         map[string]string{infrav1.ClusterAWSCloudProviderTagKey(clusterName): string(infrav1.ResourceLifecycleOwned)},
+			expectDelete: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			mockControl := gomock.NewController(t)
+			defer mockControl.Finish()
+
+			eksMock := mock_eksiface.NewMockEKSAPI(mockControl)
+
+			scheme := runtime.NewScheme()
+			_ = infrav1.AddToScheme(scheme)
+			_ = ekscontrolplanev1.AddToScheme(scheme)
+			client := fake.NewClientBuilder().WithScheme(scheme).Build()
+			scope, err := scope.NewManagedControlPlaneScope(scope.ManagedControlPlaneScopeParams{
+				Client: client,
+				Cluster: &clusterv1.Cluster{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "ns",
+						Name:      clusterName,
+					},
+				},
+				ControlPlane: &ekscontrolplanev1.AWSManagedControlPlane{
+					Spec: ekscontrolplanev1.AWSManagedControlPlaneSpec{
+						EKSClusterName: eksClusterName,
+					},
+				},
+			})
+			g.Expect(err).To(BeNil())
+
+			eksMock.EXPECT().
+				DescribeCluster(gomock.Eq(context.TODO()), gomock.Eq(&eks.DescribeClusterInput{Name: aws.String(eksClusterName)})).
+				Return(&eks.DescribeClusterOutput{
+					Cluster: &ekstypes.Cluster{
+						Name:   aws.String(eksClusterName),
+						Status: ekstypes.ClusterStatusActive,
+						Tags:   tc.tags,
+					},
+				}, nil)
+			if tc.expectDelete {
+				eksMock.EXPECT().
+					DeleteCluster(gomock.Eq(context.TODO()), gomock.Eq(&eks.DeleteClusterInput{Name: aws.String(eksClusterName)})).
+					Return(&eks.DeleteClusterOutput{}, nil)
+				eksMock.EXPECT().
+					WaitUntilClusterDeleted(gomock.Eq(context.TODO()), gomock.Eq(&eks.DescribeClusterInput{Name: aws.String(eksClusterName)}), gomock.Any()).
+					Return(nil)
+			}
+
+			s := NewService(scope)
+			s.EKSClient = eksMock
+
+			err = s.deleteCluster(context.TODO())
+			if !tc.expectDelete {
+				// An error stops DeleteControlPlane before it cleans up IAM, OIDC and network
+				// resources the retained cluster may still use.
+				g.Expect(err).To(MatchError(ContainSubstring("must have a tag with key")))
+				return
+			}
+			g.Expect(err).To(BeNil())
+		})
+	}
+}
+
 func TestReconcileAccessConfig(t *testing.T) {
 	clusterName := "default.cluster"
 	tests := []struct {
