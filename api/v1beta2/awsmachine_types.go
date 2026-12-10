@@ -77,6 +77,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="!has(self.capacityReservationId) || !has(self.marketType) || self.marketType != 'Spot'",message="capacityReservationId may not be set when marketType is Spot"
 // +kubebuilder:validation:XValidation:rule="!has(self.capacityReservationId) || !has(self.spotMarketOptions)",message="capacityReservationId cannot be set when spotMarketOptions is specified"
 // +kubebuilder:validation:XValidation:rule="!(has(self.ami) && has(self.ami.filters) && size(self.ami.filters) > 0) || (!has(self.imageLookupFormat) && !has(self.imageLookupOrg) && !has(self.imageLookupBaseOS))",message="ami.filters is mutually exclusive with imageLookupFormat, imageLookupOrg, and imageLookupBaseOS"
+// +kubebuilder:validation:XValidation:rule="!(has(self.enclaveOptions) && has(self.enclaveOptions.enabled) && self.enclaveOptions.enabled) || !has(self.cpuOptions) || !has(self.cpuOptions.confidentialCompute) || self.cpuOptions.confidentialCompute != 'AMDEncryptedVirtualizationNestedPaging'",message="enclaveOptions.enabled cannot be true when cpuOptions.confidentialCompute is AMDEncryptedVirtualizationNestedPaging"
 type AWSMachineSpec struct {
 	// ProviderID is the unique identifier as specified by the cloud provider.
 	ProviderID *string `json:"providerID,omitempty"`
@@ -121,6 +122,10 @@ type AWSMachineSpec struct {
 	// When omitted, this means no opinion and the AWS platform is left to choose a reasonable default.
 	// +optional
 	CPUOptions CPUOptions `json:"cpuOptions,omitempty,omitzero"`
+
+	// EnclaveOptions defines the options for Nitro Enclave support on the instance.
+	// +optional
+	EnclaveOptions *EnclaveOptions `json:"enclaveOptions,omitempty"`
 
 	// AdditionalTags is an optional set of tags to add to an instance, in addition to the ones added by default by the
 	// AWS provider. If both the AWSCluster and the AWSMachine specify the same tag name with different values, the
