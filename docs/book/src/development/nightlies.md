@@ -12,7 +12,7 @@ Nightly builds serve several purposes:
 
 Overall, nightly builds play a crucial role in software development by promoting user testing, early bug detection, and rapid iteration.
 
-CAPA Nightly build jobs run in Prow. For details on how this is configured you can check the [Periodics Jobs section](../topics/reference/jobs.md#periodics).
+CAPA Nightly build jobs run in Prow. For details on how this is configured you can check the [Periodics Jobs section](../reference/jobs.md#periodics).
 
 ## Usage
 
