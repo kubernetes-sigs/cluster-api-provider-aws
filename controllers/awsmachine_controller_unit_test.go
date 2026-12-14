@@ -56,6 +56,7 @@ import (
 	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util"
+	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
 )
 
 const providerID = "aws:////myMachine"
@@ -2780,6 +2781,40 @@ func TestAWSMachineReconcilerReconcile(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAWSMachineStartupHandoff characterizes the first two reconciles on the shipped controller.
+func TestAWSMachineStartupHandoff(t *testing.T) {
+	g := NewWithT(t)
+	c := fake.NewClientBuilder().
+		WithStatusSubresource(&clusterv1.Cluster{}, &infrav1.AWSCluster{}, &infrav1.AWSMachine{}).
+		Build()
+	_, machine := createStartupParents(t, c, "startup-test")
+	g.Expect(c.Create(ctx, machine)).To(Succeed())
+
+	ec2Mock := mock_services.NewMockEC2Interface(gomock.NewController(t))
+	r := AWSMachineReconciler{
+		Client:            c,
+		ec2ServiceFactory: func(scope.EC2Scope) services.EC2Interface { return ec2Mock },
+	}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(machine)}
+	before := &infrav1.AWSMachine{}
+	g.Expect(c.Get(ctx, req.NamespacedName, before)).To(Succeed())
+	g.Expect(before.Status.Conditions).To(BeEmpty())
+
+	// No mock expectations yet: any EC2 call on this pass fails the test.
+	result, err := r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result).To(Equal(ctrl.Result{}))
+	after := &infrav1.AWSMachine{}
+	g.Expect(c.Get(ctx, req.NamespacedName, after)).To(Succeed())
+	g.Expect(v1beta1conditions.IsFalse(after, clusterv1beta1.PausedV1Beta2Condition)).To(BeTrue())
+	g.Expect(after.ResourceVersion).NotTo(Equal(before.ResourceVersion))
+
+	lookupReached := errors.New("reached first EC2 lookup")
+	ec2Mock.EXPECT().GetRunningInstanceByTags(gomock.Any()).Return(nil, lookupReached)
+	_, err = r.Reconcile(ctx, req)
+	g.Expect(err).To(MatchError(lookupReached))
 }
 
 func TestAWSMachineReconcilerReconcileDefaultsToLoadBalancerTypeClassic(t *testing.T) {
