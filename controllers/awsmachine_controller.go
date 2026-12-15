@@ -206,8 +206,12 @@ func (r *AWSMachineReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	infrav1.SetDefaults_AWSMachineSpec(&awsMachine.Spec)
 
-	if isPaused, conditionChanged, err := paused.EnsurePausedCondition(ctx, r.Client, cluster, awsMachine); err != nil || isPaused || conditionChanged {
+	// Status-only Paused condition writes are filtered by the UpdateFunc; requeue so
+	// provisioning continues without waiting for an unrelated event or informer resync.
+	if isPaused, conditionChanged, err := paused.EnsurePausedCondition(ctx, r.Client, cluster, awsMachine); err != nil || isPaused {
 		return ctrl.Result{}, err
+	} else if conditionChanged {
+		return ctrl.Result{Requeue: true}, nil
 	}
 
 	// Create the machine scope
