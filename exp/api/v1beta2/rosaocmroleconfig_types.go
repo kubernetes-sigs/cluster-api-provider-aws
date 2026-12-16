@@ -67,6 +67,10 @@ const (
 
 	// ROSAOCMRoleConfigLinkedReason used to indicate that the OCM role has been linked to the organization.
 	ROSAOCMRoleConfigLinkedReason = "Linked"
+
+	// ROSAOCMRoleConfigOwnershipConflictReason used to report that the IAM role the
+	// ROSAOCMRoleConfig would create or adopt is tagged as owned by a different ROSAOCMRoleConfig.
+	ROSAOCMRoleConfigOwnershipConflictReason = "OwnershipConflict"
 )
 
 // ROSAOCMRoleConfigSpec defines the desired state of ROSAOCMRoleConfig
