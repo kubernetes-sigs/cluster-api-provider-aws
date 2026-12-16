@@ -176,20 +176,24 @@ func (r *ROSARoleConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, fmt.Errorf("account Roles: %w", err)
 	}
 
-	if externalID := scope.RosaRoleConfig.Spec.AccountRoleConfig.TrustPolicyExternalID; externalID != "" {
-		prefix := scope.RosaRoleConfig.Spec.AccountRoleConfig.Prefix
-		for _, suffix := range []string{expinfrav1.HCPROSAInstallerRole, expinfrav1.HCPROSASupportRole} {
-			roleName := prefix + suffix
-			if err := rosa.ApplyTrustPolicyExternalID(ctx, scope.IAMClient(), roleName, externalID); err != nil {
-				v1beta1conditions.MarkFalse(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigReadyCondition, expinfrav1.RosaRoleConfigReconciliationFailedReason, clusterv1beta1.ConditionSeverityError, "Trust policy external ID failure: %v", err)
-				return ctrl.Result{}, fmt.Errorf("trust policy external ID: %w", err)
+	// Reporting an account role owned by another ROSARoleConfig is one thing; rewriting its trust
+	// policy is another. Leave foreign roles exactly as their owner configured them.
+	if !v1beta1conditions.Has(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigAccountRolesOwnershipConflictCondition) {
+		if externalID := scope.RosaRoleConfig.Spec.AccountRoleConfig.TrustPolicyExternalID; externalID != "" {
+			prefix := scope.RosaRoleConfig.Spec.AccountRoleConfig.Prefix
+			for _, suffix := range []string{expinfrav1.HCPROSAInstallerRole, expinfrav1.HCPROSASupportRole} {
+				roleName := prefix + suffix
+				if err := rosa.ApplyTrustPolicyExternalID(ctx, scope.IAMClient(), roleName, externalID); err != nil {
+					v1beta1conditions.MarkFalse(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigReadyCondition, expinfrav1.RosaRoleConfigReconciliationFailedReason, clusterv1beta1.ConditionSeverityError, "Trust policy external ID failure: %v", err)
+					return ctrl.Result{}, fmt.Errorf("trust policy external ID: %w", err)
+				}
 			}
 		}
 	}
 
 	if err := r.reconcileOIDC(scope, rt); err != nil {
 		v1beta1conditions.MarkFalse(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigReadyCondition, expinfrav1.RosaRoleConfigReconciliationFailedReason, clusterv1beta1.ConditionSeverityError, "OIDC Config/provider failure: %v", err)
-		return ctrl.Result{}, fmt.Errorf("oicd Config: %w", err)
+		return ctrl.Result{}, fmt.Errorf("oidc Config: %w", err)
 	}
 
 	if err := r.reconcileOperatorRoles(scope, rt); err != nil {
@@ -241,12 +245,44 @@ func (r *ROSARoleConfigReconciler) reconcileDelete(scope *scope.RosaRoleConfigSc
 
 func (r *ROSARoleConfigReconciler) reconcileOperatorRoles(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime) error {
 	prefix := scope.RosaRoleConfig.Spec.OperatorRoleConfig.Prefix
+	ownership := rosa.NewROSARoleConfigOwnership(scope.RosaRoleConfig.Namespace, scope.RosaRoleConfig.Name)
 
 	// Use targeted GetRoleByName lookups instead of ListOperatorRoles. ListOperatorRoles
 	// calls ListRoleTags for every IAM role in the account, which causes throttling.
-	operatorRolesRef, err := r.lookupOperatorRolesRef(rt, prefix)
+	operatorRolesRef, ownerShipConflict, err := r.lookupOperatorRolesRef(rt, prefix, ownership)
 	if err != nil {
 		return err
+	}
+
+	if ownerShipConflict {
+		scope.Logger.Info("Operator roles are owned by another ROSARoleConfig, skipping creation.", "prefix", prefix)
+
+		v1beta1conditions.MarkTrueWithNegativePolarity(scope.RosaRoleConfig,
+			expinfrav1.RosaRoleConfigOperatorRolesOwnershipConflictCondition,
+			expinfrav1.RosaRoleConfigOwnershipConflictReason, clusterv1beta1.ConditionSeverityError,
+			"%s. Operator roles with prefix %q",
+			rosa.ROSARoleConfigOwnershipConflictMessage, prefix)
+
+		// Set the Operator roles ref even if they are owned by another ROSARoleConfig, so that the
+		// status reflects the actual ARNs in use.
+		scope.RosaRoleConfig.Status.OperatorRolesRef = operatorRolesRef
+
+		return nil
+	}
+
+	// The operator prefix is this ROSARoleConfig's, so a conflict recorded by an earlier pass no
+	// longer stands.
+	v1beta1conditions.Delete(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigOperatorRolesOwnershipConflictCondition)
+
+	// Every operator role trusts the installer role of the account prefix, so an account role
+	// owned by another ROSARoleConfig blocks operator role creation as well, even though the
+	// operator prefix itself is free. Creating them here would wire this ROSARoleConfig's operator
+	// roles to a role it does not own.
+	if v1beta1conditions.Has(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigAccountRolesOwnershipConflictCondition) {
+		scope.Logger.Info("Account roles are owned by another ROSARoleConfig, skipping operator role creation.")
+
+		scope.RosaRoleConfig.Status.OperatorRolesRef = operatorRolesRef
+		return nil
 	}
 
 	if r.operatorRolesReady(operatorRolesRef) {
@@ -278,7 +314,7 @@ func (r *ROSARoleConfigReconciler) reconcileOperatorRoles(scope *scope.RosaRoleC
 		return err
 	}
 
-	operatorRolesRef, err = r.lookupOperatorRolesRef(rt, prefix)
+	operatorRolesRef, _, err = r.lookupOperatorRolesRef(rt, prefix, ownership)
 	if err != nil {
 		return err
 	}
@@ -289,9 +325,12 @@ func (r *ROSARoleConfigReconciler) reconcileOperatorRoles(scope *scope.RosaRoleC
 
 // lookupOperatorRolesRef fetches each operator role ARN by its exact name using GetRoleByName.
 // This avoids ListOperatorRoles, which calls ListRoleTags for every IAM role in the account.
-func (r *ROSARoleConfigReconciler) lookupOperatorRolesRef(rt *rosacli.Runtime, prefix string) (v1beta2.AWSRolesRef, error) {
+//
+// The second return value reports that at least one operator role of the prefix is owned by a
+// different ROSARoleConfig.
+func (r *ROSARoleConfigReconciler) lookupOperatorRolesRef(rt *rosacli.Runtime, prefix string, ownership rosa.Ownership) (v1beta2.AWSRolesRef, bool, error) {
 	ref := v1beta2.AWSRolesRef{}
-	err := lookupRoleARNs(rt.AWSClient, []roleNameLookup{
+	ownedByAnother, err := lookupRoleARNs(rt.AWSClient, ownership, []roleNameLookup{
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.IngressOperatorARNSuffix), &ref.IngressARN},
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.ImageRegistryARNSuffix), &ref.ImageRegistryARN},
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.StorageARNSuffix), &ref.StorageARN},
@@ -301,10 +340,18 @@ func (r *ROSARoleConfigReconciler) lookupOperatorRolesRef(rt *rosacli.Runtime, p
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.ControlPlaneOperatorARNSuffix), &ref.ControlPlaneOperatorARN},
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.KMSProviderARNSuffix), &ref.KMSProviderARN},
 	})
-	return ref, err
+	return ref, ownedByAnother, err
 }
 
 func (r *ROSARoleConfigReconciler) reconcileOIDC(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime) error {
+	// The operator roles cannot be created while the account roles belong to another
+	// ROSARoleConfig, and the OIDC config and provider exist only to serve them, so there is
+	// nothing to create here either.
+	if v1beta1conditions.Has(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigAccountRolesOwnershipConflictCondition) {
+		scope.Logger.Info("Account roles are owned by another ROSARoleConfig, skipping create OIDC provider.")
+		return nil
+	}
+
 	oidcID := ""
 	switch scope.RosaRoleConfig.Spec.OidcProviderType {
 	case expinfrav1.Managed:
@@ -367,13 +414,34 @@ func (r *ROSARoleConfigReconciler) reconcileOIDC(scope *scope.RosaRoleConfigScop
 
 func (r *ROSARoleConfigReconciler) reconcileAccountRoles(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime) error {
 	prefix := scope.RosaRoleConfig.Spec.AccountRoleConfig.Prefix
+	ownership := rosa.NewROSARoleConfigOwnership(scope.RosaRoleConfig.Namespace, scope.RosaRoleConfig.Name)
 
 	// Use targeted GetRoleByName lookups instead of ListAccountRoles. ListAccountRoles
 	// calls ListRoleTags for every IAM role in the account, which causes throttling.
-	accountRolesRef, err := r.lookupAccountRolesRef(rt, prefix)
+	accountRolesRef, ownerShipConflict, err := r.lookupAccountRolesRef(rt, prefix, ownership)
 	if err != nil {
 		return err
 	}
+
+	if ownerShipConflict {
+		scope.Logger.Info("Account roles are owned by another ROSARoleConfig, skipping creation.", "prefix", prefix)
+
+		v1beta1conditions.MarkTrueWithNegativePolarity(scope.RosaRoleConfig,
+			expinfrav1.RosaRoleConfigAccountRolesOwnershipConflictCondition,
+			expinfrav1.RosaRoleConfigOwnershipConflictReason, clusterv1beta1.ConditionSeverityError,
+			"%s. Account roles with prefix %q",
+			rosa.ROSARoleConfigOwnershipConflictMessage, prefix)
+
+		// Set the account roles ref even if they are owned by another ROSARoleConfig, so that the
+		// status reflects the actual ARNs in use.
+		scope.RosaRoleConfig.Status.AccountRolesRef = accountRolesRef
+
+		return nil
+	}
+
+	// The account prefix is this ROSARoleConfig's, so a conflict recorded by an earlier pass no
+	// longer stands.
+	v1beta1conditions.Delete(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigAccountRolesOwnershipConflictCondition)
 
 	if r.accountRolesReady(accountRolesRef) {
 		scope.RosaRoleConfig.Status.AccountRolesRef = accountRolesRef
@@ -392,7 +460,7 @@ func (r *ROSARoleConfigReconciler) reconcileAccountRoles(scope *scope.RosaRoleCo
 		return err
 	}
 
-	accountRolesRef, err = r.lookupAccountRolesRef(rt, prefix)
+	accountRolesRef, _, err = r.lookupAccountRolesRef(rt, prefix, ownership)
 	if err != nil {
 		return err
 	}
@@ -403,20 +471,34 @@ func (r *ROSARoleConfigReconciler) reconcileAccountRoles(scope *scope.RosaRoleCo
 
 // lookupAccountRolesRef fetches each account role ARN by its exact name using GetRoleByName.
 // This avoids ListAccountRoles, which calls ListRoleTags for every IAM role in the account.
-func (r *ROSARoleConfigReconciler) lookupAccountRolesRef(rt *rosacli.Runtime, prefix string) (expinfrav1.AccountRolesRef, error) {
+//
+// The second return value reports that at least one account role of the prefix is owned by a
+// different ROSARoleConfig.
+func (r *ROSARoleConfigReconciler) lookupAccountRolesRef(rt *rosacli.Runtime, prefix string, ownership rosa.Ownership) (expinfrav1.AccountRolesRef, bool, error) {
 	ref := expinfrav1.AccountRolesRef{}
-	err := lookupRoleARNs(rt.AWSClient, []roleNameLookup{
+	ownedByAnother, err := lookupRoleARNs(rt.AWSClient, ownership, []roleNameLookup{
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.HCPROSAInstallerRole), &ref.InstallerRoleARN},
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.HCPROSASupportRole), &ref.SupportRoleARN},
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.HCPROSAWorkerRole), &ref.WorkerRoleARN},
 	})
-	return ref, err
+	return ref, ownedByAnother, err
 }
 
 // lookupRoleARNs calls GetRoleByName for each entry and writes the ARN into dest.
 // Roles that do not yet exist are silently skipped; any other error is returned immediately.
 // This avoids List*Roles calls that enumerate every IAM role and call ListRoleTags per role.
-func lookupRoleARNs(awsClient aws.Client, lookups []roleNameLookup) error {
+//
+// Every role that does exist is also checked against ownership, from the tags the same
+// GetRoleByName call already returned:
+//   - no ownership tag: the tag is added, so the role is claimed by this ROSARoleConfig;
+//   - an ownership tag naming this ROSARoleConfig: nothing to do;
+//   - an ownership tag naming a different one: the role is left exactly as its owner configured
+//     it and the returned flag is set.
+//
+// The flag is the only thing reported about a foreign role. The conflicting tag's value names a
+// ROSARoleConfig the reader may have no access to, so it never leaves pkg/rosa.
+func lookupRoleARNs(awsClient aws.Client, ownership rosa.Ownership, lookups []roleNameLookup) (bool, error) {
+	ownedByAnother := false
 	for _, lk := range lookups {
 		role, err := awsClient.GetRoleByName(lk.name)
 		if err != nil {
@@ -424,16 +506,30 @@ func lookupRoleARNs(awsClient aws.Client, lookups []roleNameLookup) error {
 			if errors.As(err, &notFound) {
 				continue
 			}
-			return err
+			return false, err
 		}
-		if role.Arn != nil {
-			*lk.dest = *role.Arn
+		if role.Arn == nil {
+			continue
+		}
+		*lk.dest = *role.Arn
+
+		if err := ownership.EnsureRoleTag(awsClient, lk.name, role.Tags); err != nil {
+			if !rosa.IsOwnershipConflict(err) {
+				return false, err
+			}
+			ownedByAnother = true
 		}
 	}
-	return nil
+
+	return ownedByAnother, nil
 }
 
 func (r *ROSARoleConfigReconciler) deleteAccountRoles(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime) error {
+	if v1beta1conditions.Has(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigAccountRolesOwnershipConflictCondition) {
+		scope.Logger.Info("Account roles are owned by another ROSARoleConfig, skipping deletion.")
+		return nil
+	}
+
 	// list all account role names.
 	prefix := scope.RosaRoleConfig.Spec.AccountRoleConfig.Prefix
 	hasSharedVpcPolicies := scope.RosaRoleConfig.Spec.AccountRoleConfig.SharedVPCConfig.IsSharedVPC()
@@ -454,6 +550,11 @@ func (r *ROSARoleConfigReconciler) deleteAccountRoles(scope *scope.RosaRoleConfi
 }
 
 func (r *ROSARoleConfigReconciler) deleteOIDC(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime) error {
+	if v1beta1conditions.Has(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigAccountRolesOwnershipConflictCondition) {
+		scope.Logger.Info("Account roles are owned by another ROSARoleConfig, skipping OIDC deletion.")
+		return nil
+	}
+
 	// Delete only managed oidc
 	if scope.RosaRoleConfig.Spec.OidcProviderType == expinfrav1.Managed && scope.RosaRoleConfig.Status.OIDCID != "" {
 		oidcConfig, err := rt.OCMClient.GetOidcConfig(scope.RosaRoleConfig.Status.OIDCID)
@@ -479,6 +580,11 @@ func (r *ROSARoleConfigReconciler) deleteOIDC(scope *scope.RosaRoleConfigScope, 
 }
 
 func (r *ROSARoleConfigReconciler) deleteOperatorRoles(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime) error {
+	if v1beta1conditions.Has(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigOperatorRolesOwnershipConflictCondition) {
+		scope.Logger.Info("Operator roles are owned by another ROSARoleConfig, skipping deletion.")
+		return nil
+	}
+
 	prefix := scope.RosaRoleConfig.Spec.OperatorRoleConfig.Prefix
 	if usedOperatorRoles, err := rt.OCMClient.HasAClusterUsingOperatorRolesPrefix(prefix); err != nil {
 		return err

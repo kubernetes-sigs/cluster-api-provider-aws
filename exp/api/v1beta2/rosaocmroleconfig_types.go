@@ -67,6 +67,20 @@ const (
 
 	// ROSAOCMRoleConfigLinkedReason used to indicate that the OCM role has been linked to the organization.
 	ROSAOCMRoleConfigLinkedReason = "Linked"
+
+	// ROSAOCMRoleConfigOwnershipConflictReason used to report that the IAM role the
+	// ROSAOCMRoleConfig would create or adopt is tagged as owned by a different ROSAOCMRoleConfig.
+	ROSAOCMRoleConfigOwnershipConflictReason = "OwnershipConflict"
+
+	// ROSAOCMRoleConfigOwnershipConflictCondition reports that the IAM role this
+	// ROSAOCMRoleConfig refers to is tagged as owned by a different ROSAOCMRoleConfig. This
+	// condition has negative polarity: it is True while the conflict exists and is removed once
+	// it is gone.
+	//
+	// It is deliberately kept out of ROSAOCMRoleConfigReadyCondition. The role exists, so the
+	// ROSAOCMRoleConfig reports its ARN and becomes ready; the conflict records that it will not
+	// tag, modify or delete that role because another ROSAOCMRoleConfig owns it.
+	ROSAOCMRoleConfigOwnershipConflictCondition = "OwnershipConflict"
 )
 
 // ROSAOCMRoleConfigSpec defines the desired state of ROSAOCMRoleConfig

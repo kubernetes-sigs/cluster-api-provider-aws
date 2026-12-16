@@ -90,6 +90,31 @@ const (
 
 	// RosaRoleConfigCreatedReason used to indicate that the RosaRoleConfig has been created.
 	RosaRoleConfigCreatedReason = "Created"
+
+	// RosaRoleConfigOwnershipConflictReason used to report that the AWS resources the
+	// RosaRoleConfig would create or adopt are tagged as owned by a different RosaRoleConfig.
+	RosaRoleConfigOwnershipConflictReason = "OwnershipConflict"
+
+	// RosaRoleConfigAccountRolesOwnershipConflictCondition reports that one or more of the account
+	// roles under the RosaRoleConfig's account role prefix are tagged as owned by a different
+	// RosaRoleConfig. This condition has negative polarity: it is True while the conflict exists
+	// and is removed once it is gone.
+	//
+	// The account and operator prefixes are configured independently, so each has its own
+	// condition. An account role conflict is the broader of the two: the operator roles trust the
+	// installer role of the account prefix, so none of them may be created while it stands, even
+	// when the operator prefix itself is unowned.
+	//
+	// It is deliberately kept out of RosaRoleConfigReadyCondition. The roles exist, so the
+	// RosaRoleConfig reports their ARNs and becomes ready; the conflict records that it will not
+	// tag, modify or delete those roles because another RosaRoleConfig owns them.
+	RosaRoleConfigAccountRolesOwnershipConflictCondition = "AccountRolesOwnershipConflict"
+
+	// RosaRoleConfigOperatorRolesOwnershipConflictCondition reports that one or more of the
+	// operator roles under the RosaRoleConfig's operator role prefix are tagged as owned by a
+	// different RosaRoleConfig. Like the account role condition it has negative polarity and is
+	// kept out of RosaRoleConfigReadyCondition.
+	RosaRoleConfigOperatorRolesOwnershipConflictCondition = "OperatorRolesOwnershipConflict"
 )
 
 // ROSARoleConfigSpec defines the desired state of ROSARoleConfig

@@ -52,6 +52,7 @@ import (
 	rosacontrolplanev1 "sigs.k8s.io/cluster-api-provider-aws/v2/controlplane/rosa/api/v1beta2"
 	expinfrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/exp/api/v1beta2"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/scope"
+	caparosa "sigs.k8s.io/cluster-api-provider-aws/v2/pkg/rosa"
 	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
 )
 
@@ -484,6 +485,14 @@ func TestROSARoleConfigReconcileExist(t *testing.T) {
 	mockAWSClient.EXPECT().GetOpenIDConnectProviderByOidcEndpointUrl("https://test.existing.oidc.url").Return(
 		"arn:aws:iam::123456789012:oidc-provider/test-existing-oidc-id", nil).AnyTimes()
 
+	// None of the roles above carries an ownership tag, so the lookup claims each of them.
+	taggedRoles := map[string]string{}
+	mockAWSClient.EXPECT().AddRoleTag(gomock.Any(), caparosa.ROSARoleConfigTagKey, gomock.Any()).DoAndReturn(
+		func(roleName string, _ string, value string) error {
+			taggedRoles[roleName] = value
+			return nil
+		}).AnyTimes()
+
 	mockAWSClient.EXPECT().GetCreator().Return(&aws.Creator{
 		ARN:       "arn:aws:iam::123456789012:user/test-user",
 		AccountID: "123456789012",
@@ -609,6 +618,188 @@ func TestROSARoleConfigReconcileExist(t *testing.T) {
 		g.Expect(readyCondition).ToNot(BeNil())
 		g.Expect(readyCondition.Status).To(Equal(corev1.ConditionTrue))
 		g.Expect(readyCondition.Reason).To(Equal(expinfrav1.RosaRoleConfigCreatedReason))
+	}).WithTimeout(30 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
+
+	// Every adopted IAM role was claimed with "<namespace>/<name>".
+	owner := fmt.Sprintf("%s/%s", rosaRoleConfig.Namespace, rosaRoleConfig.Name)
+	for _, roleName := range []string{
+		"test-HCP-ROSA-Installer-Role", "test-HCP-ROSA-Support-Role", "test-HCP-ROSA-Worker-Role",
+		"test-openshift-ingress-operator-cloud-credentials",
+		"test-openshift-image-registry-installer-cloud-credentials",
+		"test-openshift-cluster-csi-drivers-ebs-cloud-credentials",
+		"test-openshift-cloud-network-config-controller-cloud-credentials",
+		"test-kube-system-kube-controller-manager",
+		"test-kube-system-capa-controller-manager",
+		"test-kube-system-control-plane-operator",
+		"test-kube-system-kms-provider",
+	} {
+		g.Expect(taggedRoles).To(HaveKeyWithValue(roleName, owner))
+	}
+}
+
+// TestROSARoleConfigReconcileAccountRolesOwnedByAnother covers account roles that already carry
+// another ROSARoleConfig's ownership tag: the OwnershipConflict condition is raised, the roles are
+// reported but neither created nor re-tagged, and the condition clears once the roles become this
+// ROSARoleConfig's.
+func TestROSARoleConfigReconcileAccountRolesOwnedByAnother(t *testing.T) {
+	RegisterTestingT(t)
+	g := NewWithT(t)
+	ctx := context.TODO()
+
+	testID := generateTestID()
+
+	ssoServer := ocmsdk.MakeTCPServer()
+	apiServer := ocmsdk.MakeTCPServer()
+	defer ssoServer.Close()
+	defer apiServer.Close()
+	apiServer.SetAllowUnhandledRequests(true)
+	// Anything not routed below answers 500, so reaching GetPolicies — which reconcileAccountRoles
+	// calls immediately before CreateHCPRoles — fails the reconcile.
+	apiServer.SetUnhandledRequestStatusCode(http.StatusInternalServerError)
+
+	accessToken := ocmsdk.MakeTokenString("Bearer", 15*time.Minute)
+	ssoServer.AppendHandlers(ocmsdk.RespondWithAccessToken(accessToken))
+
+	ocmLogger, err := ocmlogging.NewGoLoggerBuilder().Debug(false).Build()
+	g.Expect(err).ToNot(HaveOccurred())
+	connection, err := sdk.NewConnectionBuilder().
+		Logger(ocmLogger).
+		Tokens(accessToken).
+		URL(apiServer.URL()).
+		Build()
+	g.Expect(err).To(BeNil())
+	ocmClient := ocm.NewClientWithConnection(connection)
+
+	apiServer.RouteToHandler("GET", "/api/clusters_mgmt/v1/oidc_configs/test-existing-oidc-id",
+		ocmsdk.RespondWithJSON(http.StatusOK, `{"id": "test-existing-oidc-id", "issuer_url": "https://test.existing.oidc.url"}`))
+
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	ns, err := testEnv.CreateNamespace(ctx, fmt.Sprintf("test-ns-owned-%s", testID))
+	g.Expect(err).ToNot(HaveOccurred())
+
+	roleConfigName := fmt.Sprintf("test-rosarole-owned-%s", testID)
+	owner := fmt.Sprintf("%s/%s", ns.Name, roleConfigName)
+
+	// The account roles belong to another ROSARoleConfig until the second half of the test hands
+	// them over; the operator roles are unclaimed and this ROSARoleConfig tags them as its own.
+	accountRoleOwner := "other-namespace/other-role-config"
+	mockAWSClient := aws.NewMockClient(mockCtrl)
+	mockAWSClient.EXPECT().GetRoleByName(gomock.Any()).DoAndReturn(func(roleName string) (iamTypes.Role, error) {
+		role := iamTypes.Role{Arn: awsSdk.String("arn:aws:iam::123456789012:role/" + roleName)}
+		if strings.Contains(roleName, "HCP-ROSA") {
+			role.Tags = []iamTypes.Tag{{
+				Key:   awsSdk.String(caparosa.ROSARoleConfigTagKey),
+				Value: awsSdk.String(accountRoleOwner),
+			}}
+		}
+		return role, nil
+	}).AnyTimes()
+
+	taggedRoles := map[string]string{}
+	mockAWSClient.EXPECT().AddRoleTag(gomock.Any(), caparosa.ROSARoleConfigTagKey, gomock.Any()).DoAndReturn(
+		func(roleName string, _ string, value string) error {
+			taggedRoles[roleName] = value
+			return nil
+		}).AnyTimes()
+
+	mockAWSClient.EXPECT().GetOpenIDConnectProviderByOidcEndpointUrl("https://test.existing.oidc.url").Return(
+		"arn:aws:iam::123456789012:oidc-provider/test-existing-oidc-id", nil).AnyTimes()
+
+	mockAWSClient.EXPECT().GetCreator().Return(&aws.Creator{
+		ARN:       "arn:aws:iam::123456789012:user/test-user",
+		AccountID: "123456789012",
+		IsSTS:     false,
+	}, nil).AnyTimes()
+
+	rt := rosacli.NewRuntime()
+	rt.OCMClient = ocmClient
+	rt.AWSClient = mockAWSClient
+	rt.Creator = &aws.Creator{
+		ARN:       "arn:aws:iam::123456789012:user/test-user",
+		AccountID: "123456789012",
+		IsSTS:     false,
+	}
+
+	rosaRoleConfig := &expinfrav1.ROSARoleConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       roleConfigName,
+			Namespace:  ns.Name,
+			Finalizers: []string{expinfrav1.RosaRoleConfigFinalizer},
+		},
+		Spec: expinfrav1.ROSARoleConfigSpec{
+			AccountRoleConfig: expinfrav1.AccountRoleConfig{
+				Prefix:  "test",
+				Version: "4.15.0",
+			},
+			OperatorRoleConfig: expinfrav1.OperatorRoleConfig{
+				Prefix: "test",
+			},
+			OidcProviderType: expinfrav1.Managed,
+		},
+	}
+	createObject(g, rosaRoleConfig, ns.Name)
+	defer cleanupObject(g, rosaRoleConfig)
+
+	// Status is a subresource, so it has to be written separately from the create above. Seeding
+	// the OIDC config ID keeps reconcileOIDC to a lookup, so the test stays about ownership.
+	rosaRoleConfig.Status = expinfrav1.ROSARoleConfigStatus{OIDCID: "test-existing-oidc-id"}
+	g.Expect(testEnv.Client.Status().Update(ctx, rosaRoleConfig)).To(Succeed())
+
+	reconciler := &ROSARoleConfigReconciler{
+		Client:         testEnv.Client,
+		runtimeFactory: makeRuntimeFactory(rt),
+	}
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: rosaRoleConfig.Name, Namespace: rosaRoleConfig.Namespace}}
+
+	g.Eventually(func(g Gomega) {
+		got := &expinfrav1.ROSARoleConfig{}
+		g.Expect(testEnv.Client.Get(ctx, req.NamespacedName, got)).To(Succeed())
+		g.Expect(got.Status.OIDCID).To(Equal("test-existing-oidc-id"))
+	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+
+	g.Eventually(func(g Gomega) {
+		// The conflict does not fail the pass: the roles exist, so nothing is blocked on them.
+		_, errReconcile := reconciler.Reconcile(ctx, req)
+		g.Expect(errReconcile).ToNot(HaveOccurred())
+
+		updatedRoleConfig := &expinfrav1.ROSARoleConfig{}
+		g.Expect(reconciler.Client.Get(ctx, req.NamespacedName, updatedRoleConfig)).To(Succeed())
+
+		conflictCondition := v1beta1conditions.Get(updatedRoleConfig, expinfrav1.RosaRoleConfigAccountRolesOwnershipConflictCondition)
+		g.Expect(conflictCondition).ToNot(BeNil())
+		g.Expect(conflictCondition.Status).To(Equal(corev1.ConditionTrue))
+		g.Expect(conflictCondition.Reason).To(Equal(expinfrav1.RosaRoleConfigOwnershipConflictReason))
+		g.Expect(conflictCondition.Message).To(ContainSubstring(caparosa.ROSARoleConfigOwnershipConflictMessage))
+
+		// The prefix is named, but the ROSARoleConfig that owns the roles is not: that value could
+		// name an object in a namespace the reader has no access to.
+		g.Expect(conflictCondition.Message).To(ContainSubstring(`"test"`))
+		g.Expect(conflictCondition.Message).ToNot(ContainSubstring(accountRoleOwner))
+
+		// The foreign roles are reported, but never claimed.
+		g.Expect(updatedRoleConfig.Status.AccountRolesRef.InstallerRoleARN).To(Equal("arn:aws:iam::123456789012:role/test-HCP-ROSA-Installer-Role"))
+		g.Expect(updatedRoleConfig.Status.AccountRolesRef.SupportRoleARN).To(Equal("arn:aws:iam::123456789012:role/test-HCP-ROSA-Support-Role"))
+		g.Expect(updatedRoleConfig.Status.AccountRolesRef.WorkerRoleARN).To(Equal("arn:aws:iam::123456789012:role/test-HCP-ROSA-Worker-Role"))
+		g.Expect(taggedRoles).ToNot(HaveKey("test-HCP-ROSA-Installer-Role"))
+
+		// The operator roles are nobody's, so they are claimed as usual.
+		g.Expect(taggedRoles).To(HaveKeyWithValue("test-kube-system-kms-provider", owner))
+	}).WithTimeout(30 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
+
+	// Once the account roles carry this ROSARoleConfig's own tag — for instance because the
+	// previous owner was deleted and the roles were re-tagged — the condition goes away.
+	accountRoleOwner = owner
+
+	g.Eventually(func(g Gomega) {
+		_, errReconcile := reconciler.Reconcile(ctx, req)
+		g.Expect(errReconcile).ToNot(HaveOccurred())
+
+		updatedRoleConfig := &expinfrav1.ROSARoleConfig{}
+		g.Expect(reconciler.Client.Get(ctx, req.NamespacedName, updatedRoleConfig)).To(Succeed())
+		g.Expect(v1beta1conditions.Get(updatedRoleConfig, expinfrav1.RosaRoleConfigAccountRolesOwnershipConflictCondition)).To(BeNil())
 	}).WithTimeout(30 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
 }
 
@@ -906,6 +1097,128 @@ func TestROSARoleConfigReconcileDelete(t *testing.T) {
 	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
 }
 
+// TestLookupRoleARNs pins the ownership check lookupRoleARNs runs on every role it finds: an
+// untagged role is claimed, a role already naming this ROSARoleConfig is left alone, and a role
+// naming a different one is left untouched and reported through the returned flag.
+func TestLookupRoleARNs(t *testing.T) {
+	ownership := caparosa.NewROSARoleConfigOwnership("ns", "name")
+
+	ownershipTag := func(owner string) iamTypes.Tag {
+		return iamTypes.Tag{
+			Key:   awsSdk.String(caparosa.ROSARoleConfigTagKey),
+			Value: awsSdk.String(owner),
+		}
+	}
+
+	// newClient serves one role, or NoSuchEntity when role is nil, and records every AddRoleTag.
+	newClient := func(t *testing.T, role *iamTypes.Role, tagged *map[string]string) *aws.MockClient {
+		t.Helper()
+		mockCtrl := gomock.NewController(t)
+		t.Cleanup(mockCtrl.Finish)
+
+		client := aws.NewMockClient(mockCtrl)
+		client.EXPECT().GetRoleByName("my-role").DoAndReturn(func(roleName string) (iamTypes.Role, error) {
+			if role == nil {
+				return iamTypes.Role{}, &iamTypes.NoSuchEntityException{Message: awsSdk.String(roleName + " not found")}
+			}
+			return *role, nil
+		}).Times(1)
+		client.EXPECT().AddRoleTag(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(roleName string, _ string, value string) error {
+				(*tagged)[roleName] = value
+				return nil
+			}).AnyTimes()
+
+		return client
+	}
+
+	t.Run("claims a role that carries no ownership tag", func(t *testing.T) {
+		g := NewWithT(t)
+		tagged := map[string]string{}
+		client := newClient(t, &iamTypes.Role{Arn: awsSdk.String("arn:role/my-role")}, &tagged)
+
+		arn := ""
+		ownedByAnother, err := lookupRoleARNs(client, ownership, []roleNameLookup{{"my-role", &arn}})
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(ownedByAnother).To(BeFalse())
+		g.Expect(arn).To(Equal("arn:role/my-role"))
+		g.Expect(tagged).To(HaveKeyWithValue("my-role", "ns/name"))
+	})
+
+	t.Run("leaves a role it already owns alone", func(t *testing.T) {
+		g := NewWithT(t)
+		tagged := map[string]string{}
+		client := newClient(t, &iamTypes.Role{
+			Arn:  awsSdk.String("arn:role/my-role"),
+			Tags: []iamTypes.Tag{ownershipTag("ns/name")},
+		}, &tagged)
+
+		arn := ""
+		ownedByAnother, err := lookupRoleARNs(client, ownership, []roleNameLookup{{"my-role", &arn}})
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(ownedByAnother).To(BeFalse())
+		g.Expect(arn).To(Equal("arn:role/my-role"))
+		g.Expect(tagged).To(BeEmpty())
+	})
+
+	t.Run("reports a role owned by another ROSARoleConfig without touching it", func(t *testing.T) {
+		g := NewWithT(t)
+		tagged := map[string]string{}
+		client := newClient(t, &iamTypes.Role{
+			Arn:  awsSdk.String("arn:role/my-role"),
+			Tags: []iamTypes.Tag{ownershipTag("other-ns/other")},
+		}, &tagged)
+
+		arn := ""
+		ownedByAnother, err := lookupRoleARNs(client, ownership, []roleNameLookup{{"my-role", &arn}})
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(ownedByAnother).To(BeTrue())
+
+		// The owner's tag stays, and the role is still reported so the status can show it.
+		g.Expect(tagged).To(BeEmpty())
+		g.Expect(arn).To(Equal("arn:role/my-role"))
+	})
+
+	t.Run("skips a role that does not exist yet", func(t *testing.T) {
+		g := NewWithT(t)
+		tagged := map[string]string{}
+		client := newClient(t, nil, &tagged)
+
+		arn := ""
+		ownedByAnother, err := lookupRoleARNs(client, ownership, []roleNameLookup{{"my-role", &arn}})
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(ownedByAnother).To(BeFalse())
+		g.Expect(arn).To(BeEmpty())
+		g.Expect(tagged).To(BeEmpty())
+	})
+
+	t.Run("one foreign role sets the flag for the whole lookup", func(t *testing.T) {
+		g := NewWithT(t)
+		mockCtrl := gomock.NewController(t)
+		defer mockCtrl.Finish()
+
+		client := aws.NewMockClient(mockCtrl)
+		client.EXPECT().GetRoleByName("mine").Return(iamTypes.Role{
+			Arn:  awsSdk.String("arn:role/mine"),
+			Tags: []iamTypes.Tag{ownershipTag("ns/name")},
+		}, nil).Times(1)
+		client.EXPECT().GetRoleByName("theirs").Return(iamTypes.Role{
+			Arn:  awsSdk.String("arn:role/theirs"),
+			Tags: []iamTypes.Tag{ownershipTag("other-ns/other")},
+		}, nil).Times(1)
+
+		mineARN, theirsARN := "", ""
+		ownedByAnother, err := lookupRoleARNs(client, ownership, []roleNameLookup{
+			{"mine", &mineARN},
+			{"theirs", &theirsARN},
+		})
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(ownedByAnother).To(BeTrue())
+		g.Expect(mineARN).To(Equal("arn:role/mine"))
+		g.Expect(theirsARN).To(Equal("arn:role/theirs"))
+	})
+}
+
 // fakeSTSAssumeRoleResponse returns valid STS AssumeRole XML for the fake STS httptest server.
 func fakeSTSAssumeRoleResponse(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/xml")
@@ -1201,6 +1514,9 @@ func TestROSARoleConfigReconcileExistWithTrustPolicyExternalID(t *testing.T) {
 		iamTypes.Role{Arn: awsSdk.String("arn:aws:iam::123456789012:role/test-HCP-ROSA-Support-Role")}, nil).AnyTimes()
 	mockAWSClient.EXPECT().GetRoleByName("test-HCP-ROSA-Worker-Role").Return(
 		iamTypes.Role{Arn: awsSdk.String("arn:aws:iam::123456789012:role/test-HCP-ROSA-Worker-Role")}, nil).AnyTimes()
+
+	// The account roles above carry no ownership tag, so the lookup claims each of them.
+	mockAWSClient.EXPECT().AddRoleTag(gomock.Any(), caparosa.ROSARoleConfigTagKey, gomock.Any()).Return(nil).AnyTimes()
 
 	mockAWSClient.EXPECT().GetCreator().Return(&aws.Creator{
 		ARN:       "arn:aws:iam::123456789012:user/test-user",

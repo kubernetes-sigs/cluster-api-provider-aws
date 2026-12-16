@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sync"
 
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/google/go-cmp/cmp"
 	rosaaws "github.com/openshift/rosa/pkg/aws"
 	rosalogging "github.com/openshift/rosa/pkg/logging"
@@ -188,6 +189,18 @@ func (r *ROSAOCMRoleConfigReconciler) reconcileOCMRole(_ context.Context, scope 
 
 	// If role exists, check link status
 	if roleExists {
+		// Claim the existing role before touching it any further. A role owned by a different
+		// ROSAOCMRoleConfig keeps that owner's tag and is never deleted by this one, but it is
+		// still reported in the status and the conflict is recorded on its own condition.
+		conflict, err := r.ensureRoleOwnership(scope, rt, roleName)
+		if err != nil {
+			v1beta1conditions.MarkFalse(ocmRoleConfig, expinfrav1.ROSAOCMRoleConfigReadyCondition,
+				expinfrav1.ROSAOCMRoleConfigReconciliationFailedReason, clusterv1beta1.ConditionSeverityError,
+				"Failed to verify role ownership: %s", err.Error())
+			return ctrl.Result{}, fmt.Errorf("failed to verify role ownership: %w", err)
+		}
+		r.reportOwnershipConflict(scope, roleName, conflict)
+
 		ocmRoleConfig.Status.RoleARN = existingRoleARN
 		ocmRoleConfig.Status.OrganizationID = orgID
 
@@ -224,6 +237,20 @@ func (r *ROSAOCMRoleConfigReconciler) reconcileOCMRole(_ context.Context, scope 
 			return ctrl.Result{}, nil
 		}
 
+		// Role exists but is not linked. Completing it means GetOrCreateOCMRole, which self-heals
+		// the role in place — attaching policies and adding the admin tag — and then links it. A
+		// role owned by a different ROSAOCMRoleConfig must not be changed that way, so the pass
+		// stops here. Unlike the linked case, the organization is not pointing at this role, so
+		// there is nothing to report as ready either.
+		if conflict {
+			v1beta1conditions.MarkFalse(ocmRoleConfig, expinfrav1.ROSAOCMRoleConfigReadyCondition,
+				expinfrav1.ROSAOCMRoleConfigOwnershipConflictReason, clusterv1beta1.ConditionSeverityError,
+				"%s", caparosa.ROSAOCMRoleConfigOwnershipConflictMessage)
+			scope.Logger.Info("OCM role exists but is not linked and is owned by another ROSAOCMRoleConfig, leaving it untouched", "roleARN", existingRoleARN)
+
+			return ctrl.Result{RequeueAfter: defaultRequeueInterval}, nil
+		}
+
 		// Role exists but not linked - will proceed to GetOrCreateOCMRole for self-healing/linking
 		scope.Logger.Info("OCM role exists but not linked, will complete creation and link to organization", "roleARN", existingRoleARN)
 	}
@@ -252,8 +279,35 @@ func (r *ROSAOCMRoleConfigReconciler) reconcileOCMRole(_ context.Context, scope 
 		return ctrl.Result{}, fmt.Errorf("failed to get or create OCM role: %w", err)
 	}
 
+	// Record what was just created before anything else can fail. The deferred PatchObject in
+	// Reconcile persists the status on every return path, so a later failure cannot lose track of
+	// the role and policies that now exist in AWS; without this, reconcileDelete would see an
+	// empty status, skip cleanup, and orphan them.
 	ocmRoleConfig.Status.RoleARN = roleARN
 	ocmRoleConfig.Status.OrganizationID = orgID
+
+	// Tag the role that was just created so a different ROSAOCMRoleConfig cannot adopt it later.
+	// GetOrCreateOCMRole may also have returned a pre-existing role, which is why a conflict is
+	// still possible here; it is reported rather than treated as a failure.
+	conflict, err := r.ensureRoleOwnership(scope, rt, roleName)
+	if err != nil {
+		v1beta1conditions.MarkFalse(ocmRoleConfig, expinfrav1.ROSAOCMRoleConfigReadyCondition,
+			expinfrav1.ROSAOCMRoleConfigReconciliationFailedReason, clusterv1beta1.ConditionSeverityError,
+			"Failed to tag OCM role: %s", err.Error())
+		return ctrl.Result{}, fmt.Errorf("failed to tag OCM role: %w", err)
+	}
+	r.reportOwnershipConflict(scope, roleName, conflict)
+
+	// Reaching a conflict here means the role was claimed by a different ROSAOCMRoleConfig while
+	// this pass was running. The role and its ARN are already recorded above so deletion can still
+	// clean up, but the organization must not be pointed at a role this object does not own.
+	if conflict {
+		v1beta1conditions.MarkFalse(ocmRoleConfig, expinfrav1.ROSAOCMRoleConfigReadyCondition,
+			expinfrav1.ROSAOCMRoleConfigOwnershipConflictReason, clusterv1beta1.ConditionSeverityError,
+			"%s", caparosa.ROSAOCMRoleConfigOwnershipConflictMessage)
+
+		return ctrl.Result{RequeueAfter: defaultRequeueInterval}, nil
+	}
 
 	// Acquire per-organization mutex to prevent concurrent LinkOrgToRole races.
 	// Multiple ROSAOCMRoleConfigs with different AWS accounts can link to the same org,
@@ -311,6 +365,17 @@ func (r *ROSAOCMRoleConfigReconciler) reconcileDelete(_ context.Context, scope *
 		return fmt.Errorf("failed to parse role ARN: %w", err)
 	}
 
+	// An IAM role owned by a different ROSAOCMRoleConfig must never be unlinked or deleted. When a
+	// conflict is detected the AWS resources are left untouched and only the CR is removed.
+	conflict, err := r.ownedByAnotherOCMRoleConfig(scope, rt, roleName)
+	if err != nil {
+		return err
+	}
+	if conflict != nil {
+		scope.Info("Skipping OCM role deletion, the role is owned by another ROSAOCMRoleConfig", "conflict", conflict.Error())
+		return nil
+	}
+
 	if err := func() error {
 		// Acquire per-organization mutex to prevent concurrent unlink/link races.
 		// Multiple ROSAOCMRoleConfigs with different AWS accounts can link to the same org,
@@ -358,6 +423,80 @@ func (r *ROSAOCMRoleConfigReconciler) reconcileDelete(_ context.Context, scope *
 	}
 
 	return nil
+}
+
+// ocmRoleOwnership returns the rosa-ocm-role-config ownership tag written on the IAM role the
+// ROSAOCMRoleConfig owns. ROSAOCMRoleConfig is cluster-scoped, so the owner is the name alone.
+func ocmRoleOwnership(scope *scope.ROSAOCMRoleConfigScope) caparosa.Ownership {
+	return caparosa.NewROSAOCMRoleConfigOwnership(scope.ROSAOCMRoleConfig.Name)
+}
+
+// ensureRoleOwnership writes the ownership tag on the named IAM role when the tag is absent. It
+// reports whether the role is instead already owned by a different ROSAOCMRoleConfig, which is
+// not an error: the tag is left untouched and the caller records the conflict. A role that does
+// not exist yet is a no-op.
+func (r *ROSAOCMRoleConfigReconciler) ensureRoleOwnership(scope *scope.ROSAOCMRoleConfigScope, rt *rosacli.Runtime, roleName string) (bool, error) {
+	role, err := rt.AWSClient.GetRoleByName(roleName)
+	if err != nil {
+		var notFound *iamtypes.NoSuchEntityException
+		if errors.As(err, &notFound) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	if err := ocmRoleOwnership(scope).EnsureRoleTag(rt.AWSClient, roleName, role.Tags); err != nil {
+		if caparosa.IsOwnershipConflict(err) {
+			// The role belongs to a different ROSAOCMRoleConfig. Its tag is left as it is, but
+			// reconciliation continues: the role exists, so this ROSAOCMRoleConfig still reports
+			// it and becomes ready, with the conflict recorded on its own condition.
+			return true, nil
+		}
+		return false, err
+	}
+
+	return false, nil
+}
+
+// ownedByAnotherOCMRoleConfig reports whether the named IAM role is tagged as owned by a different
+// ROSAOCMRoleConfig. It never writes tags.
+func (r *ROSAOCMRoleConfigReconciler) ownedByAnotherOCMRoleConfig(scope *scope.ROSAOCMRoleConfigScope, rt *rosacli.Runtime, roleName string) (*caparosa.OwnershipConflictError, error) {
+	role, err := rt.AWSClient.GetRoleByName(roleName)
+	if err != nil {
+		var notFound *iamtypes.NoSuchEntityException
+		if errors.As(err, &notFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	ownership := ocmRoleOwnership(scope)
+	if ownership.HasForeignTag(role.Tags) {
+		return &caparosa.OwnershipConflictError{Resource: roleName, Ownership: ownership}, nil
+	}
+
+	return nil, nil
+}
+
+// reportOwnershipConflict records the outcome of the ownership check on the OwnershipConflict
+// condition. The condition has negative polarity, so it is set to True while the role is owned
+// elsewhere and removed once it is not, which also clears it when the owning ROSAOCMRoleConfig is
+// deleted and this one takes the role over.
+//
+// Only the role name is reported. The conflicting tag's value names a ROSAOCMRoleConfig the
+// reader may have no access to, so it never leaves pkg/rosa; the role name is derived from this
+// object's own spec and discloses nothing new.
+func (r *ROSAOCMRoleConfigReconciler) reportOwnershipConflict(scope *scope.ROSAOCMRoleConfigScope, roleName string, conflict bool) {
+	if !conflict {
+		v1beta1conditions.Delete(scope.ROSAOCMRoleConfig, expinfrav1.ROSAOCMRoleConfigOwnershipConflictCondition)
+		return
+	}
+
+	scope.Logger.Info(caparosa.ROSAOCMRoleConfigOwnershipConflictMessage, "role", roleName)
+	v1beta1conditions.MarkTrueWithNegativePolarity(scope.ROSAOCMRoleConfig,
+		expinfrav1.ROSAOCMRoleConfigOwnershipConflictCondition,
+		expinfrav1.ROSAOCMRoleConfigOwnershipConflictReason, clusterv1beta1.ConditionSeverityError,
+		"%s. Role owned by another ROSAOCMRoleConfig: %s", caparosa.ROSAOCMRoleConfigOwnershipConflictMessage, roleName)
 }
 
 func (r *ROSAOCMRoleConfigReconciler) convertProfile(profile expinfrav1.ROSAOCMRoleProfile) (ocmrole.RoleProfile, error) {
