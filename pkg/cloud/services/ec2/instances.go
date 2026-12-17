@@ -200,6 +200,12 @@ func (s *Service) CreateInstance(ctx context.Context, scope *scope.MachineScope,
 	}
 	input.SubnetID = subnetID
 
+	if enclaveOptions := scope.AWSMachine.Spec.EnclaveOptions; enclaveOptions != nil && aws.ToBool(enclaveOptions.Enabled) {
+		if sn := s.scope.Subnets().FindByID(subnetID); sn != nil && sn.IsEdge() {
+			return nil, errors.New("Nitro Enclaves are not supported in Local Zones or Wavelength Zones")
+		}
+	}
+
 	// Preserve user-defined PublicIp option.
 	input.PublicIPOnLaunch = scope.AWSMachine.Spec.PublicIP
 
@@ -296,6 +302,8 @@ func (s *Service) CreateInstance(ctx context.Context, scope *scope.MachineScope,
 	input.CapacityReservationPreference = scope.AWSMachine.Spec.CapacityReservationPreference
 
 	input.CPUOptions = scope.AWSMachine.Spec.CPUOptions
+
+	input.EnclaveOptions = scope.AWSMachine.Spec.EnclaveOptions
 
 	s.scope.Debug("Running instance", "machine-role", scope.Role())
 	s.scope.Debug("Running instance with instance metadata options", "metadata options", input.InstanceMetadataOptions)
@@ -712,6 +720,7 @@ func (s *Service) runInstance(role string, i *infrav1.Instance) (*infrav1.Instan
 	input.PrivateDnsNameOptions = getPrivateDNSNameOptionsRequest(i.PrivateDNSName)
 	input.CapacityReservationSpecification = getCapacityReservationSpecification(i.CapacityReservationID, i.CapacityReservationPreference)
 	input.CpuOptions = getInstanceCPUOptionsRequest(i.CPUOptions)
+	input.EnclaveOptions = getInstanceEnclaveOptionsRequest(i.EnclaveOptions)
 
 	if i.Tenancy != "" {
 		input.Placement = &types.Placement{
@@ -1012,6 +1021,10 @@ func (s *Service) SDKToInstance(v types.Instance) (*infrav1.Instance, error) {
 	}
 
 	i.AvailabilityZone = aws.ToString(v.Placement.AvailabilityZone)
+
+	if v.EnclaveOptions != nil && aws.ToBool(v.EnclaveOptions.Enabled) {
+		i.EnclaveOptions = &infrav1.EnclaveOptions{Enabled: aws.Bool(true)}
+	}
 
 	for _, volume := range v.BlockDeviceMappings {
 		i.VolumeIDs = append(i.VolumeIDs, *volume.Ebs.VolumeId)
@@ -1501,6 +1514,18 @@ func getInstanceCPUOptionsRequest(cpuOptions infrav1.CPUOptions) *types.CpuOptio
 	}
 
 	return request
+}
+
+// getInstanceEnclaveOptionsRequest returns the Nitro Enclaves setting to send when launching an instance.
+// It returns nil when the setting is not explicitly configured, leaving the EC2 default in place.
+func getInstanceEnclaveOptionsRequest(enclaveOptions *infrav1.EnclaveOptions) *types.EnclaveOptionsRequest {
+	if enclaveOptions == nil || enclaveOptions.Enabled == nil {
+		return nil
+	}
+
+	return &types.EnclaveOptionsRequest{
+		Enabled: enclaveOptions.Enabled,
+	}
 }
 
 // shouldEnablePrimaryIpv6 determines whether to enable a primary IPv6 address for an instance.
