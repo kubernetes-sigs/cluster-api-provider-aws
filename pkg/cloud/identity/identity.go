@@ -64,6 +64,19 @@ func NewAWSStaticPrincipalTypeProvider(identity *infrav1.AWSClusterStaticIdentit
 	}
 }
 
+// defaultAssumeRoleExpiryWindow refreshes assumed-role credentials well ahead of
+// expiration so downstream tokens (such as 15-minute EKS bearer tokens) are not
+// minted from credentials that expire before the token itself.
+const defaultAssumeRoleExpiryWindow = 20 * time.Minute
+
+func assumeRoleExpiryWindow(durationSeconds int32) time.Duration {
+	if durationSeconds <= 0 {
+		return defaultAssumeRoleExpiryWindow
+	}
+	halfDuration := (time.Duration(durationSeconds) * time.Second) / 2
+	return min(defaultAssumeRoleExpiryWindow, halfDuration)
+}
+
 // GetAssumeRoleCredentialsCache will return the CredentialsCache of a given AWSRolePrincipalTypeProvider.
 func GetAssumeRoleCredentialsCache(ctx context.Context, roleIdentityProvider *AWSRolePrincipalTypeProvider, optFns []func(*config.LoadOptions) error) (*aws.CredentialsCache, error) {
 	cfg, err := config.LoadDefaultConfig(ctx, optFns...)
@@ -90,7 +103,10 @@ func GetAssumeRoleCredentialsCache(ctx context.Context, roleIdentityProvider *AW
 		}
 	})
 
-	return aws.NewCredentialsCache(credsProvider), nil
+	expiryWindow := assumeRoleExpiryWindow(roleIdentityProvider.Principal.Spec.DurationSeconds)
+	return aws.NewCredentialsCache(credsProvider, func(o *aws.CredentialsCacheOptions) {
+		o.ExpiryWindow = expiryWindow
+	}), nil
 }
 
 // NewAWSRolePrincipalTypeProvider will create a new AWSRolePrincipalTypeProvider from an AWSClusterRoleIdentity.
