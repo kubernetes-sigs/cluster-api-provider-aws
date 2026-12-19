@@ -662,7 +662,9 @@ func validateNetwork(resourceName string, networkSpec infrav1.NetworkSpec, secon
 	if networkSpec.VPC.IsIPv6Enabled() {
 		ipv6Path := path.Child("network", "vpc", "ipv6")
 
-		if networkSpec.VPC.IPv6.CidrBlock != "" && networkSpec.VPC.IPv6.PoolID == "" {
+		// On an unmanaged VPC the IPv6 block is read back from AWS by the
+		// reconciler, so a cidrBlock without a poolId is not an error here.
+		if networkSpec.VPC.IPv6.CidrBlock != "" && networkSpec.VPC.IPv6.PoolID == "" && networkSpec.VPC.ID == "" {
 			allErrs = append(allErrs, field.Invalid(
 				ipv6Path.Child("poolId"), networkSpec.VPC.IPv6.PoolID,
 				"poolId cannot be empty if cidrBlock is set",

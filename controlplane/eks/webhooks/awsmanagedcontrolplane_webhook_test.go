@@ -25,6 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/api/v1beta2"
@@ -518,6 +519,25 @@ func TestWebhookCreateIPv6Details(t *testing.T) {
 				},
 			},
 			err: "poolId cannot be empty if cidrBlock is set",
+		},
+		{
+			name:        "ipv6 cidr block is set but pool is left empty on an unmanaged VPC",
+			kubeVersion: "v1.22",
+			addons: &[]ekscontrolplanev1.Addon{
+				{
+					Name:    vpcCniAddon,
+					Version: "1.11.0",
+				},
+			},
+			networkSpec: infrav1.NetworkSpec{
+				VPC: infrav1.VPCSpec{
+					ID: "vpc-1234567890abcdefg",
+					IPv6: &infrav1.IPv6{
+						CidrBlock: "not-empty",
+						// PoolID is empty
+					},
+				},
+			},
 		},
 		{
 			name:        "both ipv6 poolId and ipamPool are set",
@@ -1666,6 +1686,45 @@ func TestWebhookUpdateWithPodIdentity(t *testing.T) {
 
 			// Clean up
 			_ = testEnv.Delete(ctx, oldMCP)
+		})
+	}
+}
+
+func TestValidateNetworkIPv6UnmanagedVPC(t *testing.T) {
+	tests := []struct {
+		name        string
+		networkSpec infrav1.NetworkSpec
+		wantErr     string
+	}{
+		{
+			name: "managed VPC requires poolId when cidrBlock is set",
+			networkSpec: infrav1.NetworkSpec{
+				VPC: infrav1.VPCSpec{
+					IPv6: &infrav1.IPv6{CidrBlock: "2001:1234:ff00::/56"},
+				},
+			},
+			wantErr: "poolId cannot be empty if cidrBlock is set",
+		},
+		{
+			name: "unmanaged VPC accepts cidrBlock without poolId",
+			networkSpec: infrav1.NetworkSpec{
+				VPC: infrav1.VPCSpec{
+					ID:   "vpc-1234567890abcdefg",
+					IPv6: &infrav1.IPv6{CidrBlock: "2001:1234:ff00::/56"},
+				},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			errs := validateNetwork("AWSManagedControlPlane", tc.networkSpec, nil, field.NewPath("spec"))
+			if tc.wantErr != "" {
+				g.Expect(errs).To(ContainElement(MatchError(ContainSubstring(tc.wantErr))))
+			} else {
+				g.Expect(errs).To(BeEmpty())
+			}
 		})
 	}
 }
