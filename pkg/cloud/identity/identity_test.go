@@ -18,10 +18,15 @@ package identity
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	ststypes "github.com/aws/aws-sdk-go-v2/service/sts/types"
 	"github.com/golang/mock/gomock"
@@ -129,7 +134,7 @@ func TestAWSStaticPrincipalTypeProvider(t *testing.T) {
 				SessionToken:    "assumedSessionToken",
 				Source:          "AssumeRoleProvider",
 				CanExpire:       true,
-				Expires:         expiresAt,
+				Expires:         expiresAt.Add(-assumeRoleExpiryWindow(roleIdentity.Spec.DurationSeconds)),
 			},
 		},
 		{
@@ -169,7 +174,7 @@ func TestAWSStaticPrincipalTypeProvider(t *testing.T) {
 				SessionToken:    "assumedSessionToken2",
 				Source:          "AssumeRoleProvider",
 				CanExpire:       true,
-				Expires:         expiresAt,
+				Expires:         expiresAt.Add(-assumeRoleExpiryWindow(roleIdentity2.Spec.DurationSeconds)),
 			},
 		},
 	}
@@ -192,4 +197,234 @@ func TestAWSStaticPrincipalTypeProvider(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAssumeRoleCredentialsCacheExpiryWindow(t *testing.T) {
+	newRoleProvider := func(durationSeconds int32, stsClient *mock_stsiface.MockSTSClient) *AWSRolePrincipalTypeProvider {
+		staticProvider := NewAWSStaticPrincipalTypeProvider(&infrav1.AWSClusterStaticIdentity{}, &corev1.Secret{
+			Data: map[string][]byte{
+				"AccessKeyID":     []byte("static-AccessKeyID"),
+				"SecretAccessKey": []byte("static-SecretAccessKey"),
+			},
+		})
+		return &AWSRolePrincipalTypeProvider{
+			Principal: &infrav1.AWSClusterRoleIdentity{
+				Spec: infrav1.AWSClusterRoleIdentitySpec{
+					AWSRoleSpec: infrav1.AWSRoleSpec{
+						RoleArn:         "arn:aws:iam::123456789012:role/test",
+						SessionName:     "test-session",
+						DurationSeconds: durationSeconds,
+					},
+				},
+			},
+			region:         "us-west-2",
+			sourceProvider: staticProvider,
+			stsClient:      stsClient,
+		}
+	}
+
+	assumeRoleOutput := func(accessKey string, expiration time.Time) *sts.AssumeRoleOutput {
+		return &sts.AssumeRoleOutput{
+			Credentials: &ststypes.Credentials{
+				AccessKeyId:     aws.String(accessKey),
+				SecretAccessKey: aws.String("secret"),
+				SessionToken:    aws.String("token"),
+				Expiration:      aws.Time(expiration),
+			},
+		}
+	}
+
+	t.Run("renews credentials within 20-minute expiry window for 1-hour session", func(t *testing.T) {
+		g := NewWithT(t)
+		mockCtrl := gomock.NewController(t)
+		defer mockCtrl.Finish()
+
+		stsMock := mock_stsiface.NewMockSTSClient(mockCtrl)
+		now := time.Now()
+		gomock.InOrder(
+			stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(
+				assumeRoleOutput("expiring-soon", now.Add(14*time.Minute)), nil,
+			).Times(1),
+			stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(
+				assumeRoleOutput("refreshed", now.Add(60*time.Minute)), nil,
+			).Times(1),
+		)
+
+		roleProvider := newRoleProvider(3600, stsMock)
+
+		creds, err := roleProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("expiring-soon"))
+
+		creds, err = roleProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("refreshed"))
+
+		creds, err = roleProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("refreshed"))
+	})
+
+	t.Run("caps expiry window to half of short 900s session", func(t *testing.T) {
+		g := NewWithT(t)
+		mockCtrl := gomock.NewController(t)
+		defer mockCtrl.Finish()
+
+		now := time.Now()
+
+		stsFreshMock := mock_stsiface.NewMockSTSClient(mockCtrl)
+		stsFreshMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(
+			assumeRoleOutput("short-fresh", now.Add(14*time.Minute)), nil,
+		).Times(1)
+
+		freshProvider := newRoleProvider(900, stsFreshMock)
+		creds, err := freshProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("short-fresh"))
+
+		creds, err = freshProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("short-fresh"))
+
+		stsExpiringMock := mock_stsiface.NewMockSTSClient(mockCtrl)
+		gomock.InOrder(
+			stsExpiringMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(
+				assumeRoleOutput("short-expiring", now.Add(5*time.Minute)), nil,
+			).Times(1),
+			stsExpiringMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(
+				assumeRoleOutput("short-refreshed", now.Add(15*time.Minute)), nil,
+			).Times(1),
+		)
+
+		expiringProvider := newRoleProvider(900, stsExpiringMock)
+		creds, err = expiringProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("short-expiring"))
+
+		creds, err = expiringProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("short-refreshed"))
+
+		creds, err = expiringProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("short-refreshed"))
+	})
+
+	t.Run("caps expiry window against default SDK session duration when omitted", func(t *testing.T) {
+		g := NewWithT(t)
+		mockCtrl := gomock.NewController(t)
+		defer mockCtrl.Finish()
+
+		g.Expect(assumeRoleExpiryWindow(0)).To(Equal(stscreds.DefaultDuration / 2))
+
+		now := time.Now()
+		stsMock := mock_stsiface.NewMockSTSClient(mockCtrl)
+		stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(
+			assumeRoleOutput("default-duration-creds", now.Add(stscreds.DefaultDuration)), nil,
+		).Times(1)
+
+		roleProvider := newRoleProvider(0, stsMock)
+		creds, err := roleProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("default-duration-creds"))
+		g.Expect(creds.Expires.After(now)).To(BeTrue(), "expected cached credentials to remain valid when DurationSeconds is omitted")
+
+		// A second retrieval must hit the cache instead of re-calling STS.
+		creds, err = roleProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("default-duration-creds"))
+	})
+}
+
+type rotatingSourceProvider struct {
+	calls atomic.Int32
+}
+
+func (r *rotatingSourceProvider) Retrieve(_ context.Context) (aws.Credentials, error) {
+	switch r.calls.Add(1) {
+	case 1:
+		return aws.Credentials{
+			AccessKeyID:     "source-key-1",
+			SecretAccessKey: "source-secret-1",
+			CanExpire:       true,
+			Expires:         time.Now().Add(-time.Second),
+		}, nil
+	case 2:
+		return aws.Credentials{
+			AccessKeyID:     "source-key-2",
+			SecretAccessKey: "source-secret-2",
+			CanExpire:       true,
+			Expires:         time.Now().Add(-time.Second),
+		}, nil
+	default:
+		return aws.Credentials{
+			AccessKeyID:     "source-key-3",
+			SecretAccessKey: "source-secret-3",
+			CanExpire:       true,
+			Expires:         time.Now().Add(-time.Second),
+		}, nil
+	}
+}
+
+func (r *rotatingSourceProvider) Hash() (string, error) {
+	return "rotating-source", nil
+}
+
+func (r *rotatingSourceProvider) Name() string {
+	return "rotating-source"
+}
+
+func TestAWSRolePrincipalTypeProviderUsesLiveSourceProvider(t *testing.T) {
+	g := NewWithT(t)
+
+	var call atomic.Int32
+	var authHeaders []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		n := call.Add(1)
+		exp := time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339)
+		ak := "target-key-1"
+		if n > 1 {
+			exp = time.Now().UTC().Add(60 * time.Minute).Format(time.RFC3339)
+			ak = "target-key-2"
+		}
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write([]byte(`<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">` +
+			`<AssumeRoleResult><Credentials>` +
+			`<AccessKeyId>` + ak + `</AccessKeyId>` +
+			`<SecretAccessKey>secret</SecretAccessKey>` +
+			`<SessionToken>token</SessionToken>` +
+			`<Expiration>` + exp + `</Expiration>` +
+			`</Credentials></AssumeRoleResult></AssumeRoleResponse>`))
+	}))
+	defer srv.Close()
+	t.Setenv("AWS_ENDPOINT_URL_STS", srv.URL)
+
+	source := &rotatingSourceProvider{}
+	roleProvider := &AWSRolePrincipalTypeProvider{
+		Principal: &infrav1.AWSClusterRoleIdentity{
+			Spec: infrav1.AWSClusterRoleIdentitySpec{
+				AWSRoleSpec: infrav1.AWSRoleSpec{
+					RoleArn:         "arn:aws:iam::123456789012:role/test",
+					SessionName:     "test-session",
+					DurationSeconds: 900,
+				},
+			},
+		},
+		region:         "us-west-2",
+		sourceProvider: source,
+	}
+
+	creds, err := roleProvider.Retrieve(context.Background())
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(creds.AccessKeyID).To(Equal("target-key-1"))
+
+	// First credentials expire in 5m (< 7m30s window), so Retrieve refreshes via STS
+	// and must pull fresh credentials from sourceProvider instead of a static snapshot.
+	creds, err = roleProvider.Retrieve(context.Background())
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(creds.AccessKeyID).To(Equal("target-key-2"))
+	g.Expect(authHeaders).To(HaveLen(2))
+	g.Expect(strings.Contains(authHeaders[0], "Credential=source-key-2/")).To(BeTrue(), "first call header: %s", authHeaders[0])
+	g.Expect(strings.Contains(authHeaders[1], "Credential=source-key-3/")).To(BeTrue(), "second call header: %s", authHeaders[1])
 }
