@@ -70,11 +70,11 @@ func NewAWSStaticPrincipalTypeProvider(identity *infrav1.AWSClusterStaticIdentit
 const defaultAssumeRoleExpiryWindow = 20 * time.Minute
 
 func assumeRoleExpiryWindow(durationSeconds int32) time.Duration {
-	if durationSeconds <= 0 {
-		return defaultAssumeRoleExpiryWindow
+	duration := time.Duration(durationSeconds) * time.Second
+	if duration <= 0 {
+		duration = stscreds.DefaultDuration
 	}
-	halfDuration := (time.Duration(durationSeconds) * time.Second) / 2
-	return min(defaultAssumeRoleExpiryWindow, halfDuration)
+	return min(defaultAssumeRoleExpiryWindow, duration/2)
 }
 
 // GetAssumeRoleCredentialsCache will return the CredentialsCache of a given AWSRolePrincipalTypeProvider.
@@ -198,11 +198,10 @@ func (p *AWSRolePrincipalTypeProvider) Retrieve(ctx context.Context) (aws.Creden
 	if p.credentials == nil {
 		optFns := []func(*config.LoadOptions) error{config.WithRegion(p.region)}
 		if p.sourceProvider != nil {
-			sourceCreds, err := p.sourceProvider.Retrieve(ctx)
-			if err != nil {
+			if _, err := p.sourceProvider.Retrieve(ctx); err != nil {
 				return aws.Credentials{}, err
 			}
-			optFns = append(optFns, config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(sourceCreds.AccessKeyID, sourceCreds.SecretAccessKey, sourceCreds.SessionToken)))
+			optFns = append(optFns, config.WithCredentialsProvider(p.sourceProvider))
 		}
 
 		creds, err := GetAssumeRoleCredentialsCache(ctx, p, optFns)
