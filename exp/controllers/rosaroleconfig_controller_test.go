@@ -44,6 +44,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -52,6 +53,7 @@ import (
 	rosacontrolplanev1 "sigs.k8s.io/cluster-api-provider-aws/v2/controlplane/rosa/api/v1beta2"
 	expinfrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/exp/api/v1beta2"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/scope"
+	caparosa "sigs.k8s.io/cluster-api-provider-aws/v2/pkg/rosa"
 	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
 )
 
@@ -65,6 +67,14 @@ func generateTestID() string {
 func makeRuntimeFactory(rt *rosacli.Runtime) func(context.Context, *scope.RosaRoleConfigScope) (*rosacli.Runtime, error) {
 	return func(_ context.Context, _ *scope.RosaRoleConfigScope) (*rosacli.Runtime, error) {
 		return rt, nil
+	}
+}
+
+// ownershipTag builds the rosa-role-config tag for the given owner.
+func ownershipTag(owner string) iamTypes.Tag {
+	return iamTypes.Tag{
+		Key:   awsSdk.String(caparosa.ROSARoleConfigTagKey),
+		Value: awsSdk.String(owner),
 	}
 }
 
@@ -484,6 +494,14 @@ func TestROSARoleConfigReconcileExist(t *testing.T) {
 	mockAWSClient.EXPECT().GetOpenIDConnectProviderByOidcEndpointUrl("https://test.existing.oidc.url").Return(
 		"arn:aws:iam::123456789012:oidc-provider/test-existing-oidc-id", nil).AnyTimes()
 
+	// The roles above carry no rosa-role-config tag, so the reconciler must add it to each of them.
+	taggedRoles := map[string]string{}
+	mockAWSClient.EXPECT().AddRoleTag(gomock.Any(), caparosa.ROSARoleConfigTagKey, gomock.Any()).DoAndReturn(
+		func(roleName string, _ string, value string) error {
+			taggedRoles[roleName] = value
+			return nil
+		}).AnyTimes()
+
 	mockAWSClient.EXPECT().GetCreator().Return(&aws.Creator{
 		ARN:       "arn:aws:iam::123456789012:user/test-user",
 		AccountID: "123456789012",
@@ -610,6 +628,15 @@ func TestROSARoleConfigReconcileExist(t *testing.T) {
 		g.Expect(readyCondition.Status).To(Equal(corev1.ConditionTrue))
 		g.Expect(readyCondition.Reason).To(Equal(expinfrav1.RosaRoleConfigCreatedReason))
 	}).WithTimeout(30 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
+
+	// Every adopted IAM role must have been tagged with "<namespace>/<name>".
+	owner := fmt.Sprintf("%s/%s", rosaRoleConfig.Namespace, rosaRoleConfig.Name)
+	expectedTagged := accountRoleNames("test")
+	expectedTagged = append(expectedTagged, operatorRoleNames("test")...)
+	g.Expect(taggedRoles).To(HaveLen(len(expectedTagged)))
+	for _, roleName := range expectedTagged {
+		g.Expect(taggedRoles).To(HaveKeyWithValue(roleName, owner))
+	}
 }
 
 // TestROSARoleConfigSetUpRuntimePerReconciliation verifies that setUpRuntime always invokes
@@ -757,6 +784,15 @@ func TestROSARoleConfigReconcileDelete(t *testing.T) {
 		"test-kube-system-kms-provider",
 	}, nil).AnyTimes()
 
+	// The pre-delete ownership check reads every role; all of them carry this ROSARoleConfig's tag.
+	deleteOwner := ""
+	mockAWSClient.EXPECT().GetRoleByName(gomock.Any()).DoAndReturn(func(roleName string) (iamTypes.Role, error) {
+		return iamTypes.Role{
+			Arn:  awsSdk.String("arn:aws:iam::123456789012:role/" + roleName),
+			Tags: []iamTypes.Tag{ownershipTag(deleteOwner)},
+		}, nil
+	}).AnyTimes()
+
 	// Delete operator roles (called individually for each role)
 	mockAWSClient.EXPECT().DeleteOperatorRole(gomock.Any(), gomock.Any(), true).Return(map[string]bool{}, nil).AnyTimes()
 
@@ -873,6 +909,9 @@ func TestROSARoleConfigReconcileDelete(t *testing.T) {
 	createObject(g, rosaRoleConfig, ns.Name)
 	defer cleanupObject(g, rosaRoleConfig)
 
+	// The roles in AWS are tagged as owned by this ROSARoleConfig, so deletion proceeds normally.
+	deleteOwner = fmt.Sprintf("%s/%s", rosaRoleConfig.Namespace, rosaRoleConfig.Name)
+
 	// Setup the reconciler using runtimeFactory to inject mock clients per reconciliation.
 	reconciler := &ROSARoleConfigReconciler{
 		Client:         testEnv.Client,
@@ -904,6 +943,512 @@ func TestROSARoleConfigReconcileDelete(t *testing.T) {
 		}
 		g.Expect(deletedRoleConfig.Finalizers).To(BeEmpty(), "Finalizers should be removed after successful deletion")
 	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+}
+
+// TestROSARoleConfigReconcileOwnedByAnotherRoleConfig verifies that when the IAM roles already
+// exist and carry a rosa-role-config tag naming a different ROSARoleConfig, the reconciler does
+// not touch them and reports the conflict on the ready condition.
+func TestROSARoleConfigReconcileOwnedByAnotherRoleConfig(t *testing.T) {
+	RegisterTestingT(t)
+	g := NewWithT(t)
+	ctx := context.TODO()
+
+	testID := generateTestID()
+
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	mockAWSClient := aws.NewMockClient(mockCtrl)
+
+	// Every role exists and is owned by a different ROSARoleConfig.
+	mockAWSClient.EXPECT().GetRoleByName(gomock.Any()).DoAndReturn(func(roleName string) (iamTypes.Role, error) {
+		return iamTypes.Role{
+			Arn:  awsSdk.String("arn:aws:iam::123456789012:role/" + roleName),
+			Tags: []iamTypes.Tag{ownershipTag("other-namespace/other-role-config")},
+		}, nil
+	}).AnyTimes()
+
+	// Neither tagging nor role creation may happen: no AddRoleTag expectation is registered, so
+	// gomock fails the test if the reconciler tries to take ownership of a foreign role.
+
+	rt := rosacli.NewRuntime()
+	rt.AWSClient = mockAWSClient
+	rt.Creator = &aws.Creator{
+		ARN:       "arn:aws:iam::123456789012:user/test-user",
+		AccountID: "123456789012",
+		IsSTS:     false,
+	}
+
+	ns, err := testEnv.CreateNamespace(ctx, fmt.Sprintf("test-ns-owned-%s", testID))
+	g.Expect(err).ToNot(HaveOccurred())
+
+	rosaRoleConfig := &expinfrav1.ROSARoleConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       fmt.Sprintf("test-rosarole-owned-%s", testID),
+			Namespace:  ns.Name,
+			Finalizers: []string{expinfrav1.RosaRoleConfigFinalizer},
+		},
+		Spec: expinfrav1.ROSARoleConfigSpec{
+			AccountRoleConfig: expinfrav1.AccountRoleConfig{
+				Prefix:  "test",
+				Version: "4.15.0",
+			},
+			OperatorRoleConfig: expinfrav1.OperatorRoleConfig{
+				Prefix: "test",
+			},
+			OidcProviderType: expinfrav1.Managed,
+		},
+	}
+	createObject(g, rosaRoleConfig, ns.Name)
+	defer cleanupObject(g, rosaRoleConfig)
+
+	reconciler := &ROSARoleConfigReconciler{
+		Client:         testEnv.Client,
+		runtimeFactory: makeRuntimeFactory(rt),
+	}
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: rosaRoleConfig.Name, Namespace: rosaRoleConfig.Namespace}}
+
+	g.Eventually(func(g Gomega) {
+		// A conflict is permanent rather than transient, so it is surfaced on the condition
+		// instead of being returned as a reconcile error.
+		res, errReconcile := reconciler.Reconcile(ctx, req)
+		g.Expect(errReconcile).ToNot(HaveOccurred())
+		g.Expect(res.RequeueAfter).To(Equal(defaultRequeueInterval))
+
+		updatedRoleConfig := &expinfrav1.ROSARoleConfig{}
+		g.Expect(reconciler.Client.Get(ctx, req.NamespacedName, updatedRoleConfig)).To(Succeed())
+
+		readyCondition := v1beta1conditions.Get(updatedRoleConfig, expinfrav1.RosaRoleConfigReadyCondition)
+		g.Expect(readyCondition).ToNot(BeNil())
+		g.Expect(readyCondition.Status).To(Equal(corev1.ConditionFalse))
+		g.Expect(readyCondition.Reason).To(Equal(expinfrav1.RosaRoleConfigOwnershipConflictReason))
+		g.Expect(readyCondition.Message).To(Equal(caparosa.ROSARoleConfigOwnershipConflictMessage))
+
+		// The owning ROSARoleConfig named by the tag must not be disclosed on the CR.
+		g.Expect(readyCondition.Message).ToNot(ContainSubstring("other-namespace/other-role-config"))
+
+		// No ARN is adopted from a role owned by another ROSARoleConfig.
+		g.Expect(updatedRoleConfig.Status.AccountRolesRef).To(Equal(expinfrav1.AccountRolesRef{}))
+		g.Expect(updatedRoleConfig.Status.OperatorRolesRef).To(Equal(rosacontrolplanev1.AWSRolesRef{}))
+	}).WithTimeout(30 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
+}
+
+// TestROSARoleConfigReconcileDeleteOwnedByAnotherRoleConfig verifies that deleting a
+// ROSARoleConfig whose IAM roles are owned by a different ROSARoleConfig removes the CR without
+// deleting any AWS resource.
+func TestROSARoleConfigReconcileDeleteOwnedByAnotherRoleConfig(t *testing.T) {
+	RegisterTestingT(t)
+	g := NewWithT(t)
+	ctx := context.TODO()
+
+	testID := generateTestID()
+
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	mockAWSClient := aws.NewMockClient(mockCtrl)
+	mockAWSClient.EXPECT().GetRoleByName(gomock.Any()).DoAndReturn(func(roleName string) (iamTypes.Role, error) {
+		return iamTypes.Role{
+			Arn:  awsSdk.String("arn:aws:iam::123456789012:role/" + roleName),
+			Tags: []iamTypes.Tag{ownershipTag("other-namespace/other-role-config")},
+		}, nil
+	}).AnyTimes()
+
+	// No DeleteAccountRole / DeleteOperatorRole / DeleteOpenIDConnectProvider expectations are
+	// registered: gomock fails the test if the reconciler tries to delete a foreign AWS resource.
+
+	rt := rosacli.NewRuntime()
+	rt.AWSClient = mockAWSClient
+	rt.Creator = &aws.Creator{
+		ARN:       "arn:aws:iam::123456789012:user/test-user",
+		AccountID: "123456789012",
+		IsSTS:     false,
+	}
+
+	ns, err := testEnv.CreateNamespace(ctx, fmt.Sprintf("test-ns-owned-del-%s", testID))
+	g.Expect(err).ToNot(HaveOccurred())
+
+	rosaRoleConfig := &expinfrav1.ROSARoleConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       fmt.Sprintf("test-rosarole-owned-del-%s", testID),
+			Namespace:  ns.Name,
+			Finalizers: []string{expinfrav1.RosaRoleConfigFinalizer},
+		},
+		Spec: expinfrav1.ROSARoleConfigSpec{
+			AccountRoleConfig: expinfrav1.AccountRoleConfig{
+				Prefix:  "test",
+				Version: "4.15.0",
+			},
+			OperatorRoleConfig: expinfrav1.OperatorRoleConfig{
+				Prefix: "test",
+			},
+			OidcProviderType: expinfrav1.Managed,
+		},
+		// No OIDC resources were ever created, so there is nothing of this ROSARoleConfig's own
+		// left to clean up.
+	}
+	createObject(g, rosaRoleConfig, ns.Name)
+	defer cleanupObject(g, rosaRoleConfig)
+
+	recorder := record.NewFakeRecorder(10)
+	reconciler := &ROSARoleConfigReconciler{
+		Client:         testEnv.Client,
+		Recorder:       recorder,
+		runtimeFactory: makeRuntimeFactory(rt),
+	}
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: rosaRoleConfig.Name, Namespace: rosaRoleConfig.Namespace}}
+
+	g.Expect(reconciler.Client.Delete(ctx, rosaRoleConfig)).To(Succeed())
+
+	g.Eventually(func(g Gomega) {
+		got := &expinfrav1.ROSARoleConfig{}
+		g.Expect(testEnv.Client.Get(ctx, req.NamespacedName, got)).To(Succeed())
+		g.Expect(got.DeletionTimestamp).ToNot(BeNil())
+	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+
+	_, errReconcile := reconciler.Reconcile(ctx, req)
+	g.Expect(errReconcile).ToNot(HaveOccurred())
+
+	// The preserved roles are reported as an event, which outlives the deleted CR, rather than on
+	// a ready condition that disappears with it.
+	g.Expect(recorder.Events).To(Receive(And(
+		ContainSubstring(expinfrav1.RosaRoleConfigOwnershipConflictReason),
+		ContainSubstring("Preserved IAM roles owned by another ROSARoleConfig"),
+	)))
+
+	// The CR itself is removed even though no AWS resource was deleted.
+	g.Eventually(func(g Gomega) {
+		deleted := &expinfrav1.ROSARoleConfig{}
+		if err := reconciler.Client.Get(ctx, req.NamespacedName, deleted); err != nil {
+			return // Object fully deleted — desired state.
+		}
+		g.Expect(deleted.Finalizers).To(BeEmpty(), "Finalizers should be removed even when AWS resources are left in place")
+	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+}
+
+// TestROSARoleConfigReconcileDeleteForeignOperatorRolesOnly covers the mixed-ownership case: a
+// ROSARoleConfig whose operator role prefix is owned by a different ROSARoleConfig, but whose
+// account roles and managed OIDC resources are its own. Deleting it must preserve the foreign
+// operator roles while still cleaning up everything it does own, so nothing is orphaned.
+func TestROSARoleConfigReconcileDeleteForeignOperatorRolesOnly(t *testing.T) {
+	RegisterTestingT(t)
+	g := NewWithT(t)
+	ctx := context.TODO()
+
+	testID := generateTestID()
+
+	ssoServer := ocmsdk.MakeTCPServer()
+	apiServer := ocmsdk.MakeTCPServer()
+	defer ssoServer.Close()
+	defer apiServer.Close()
+	apiServer.SetAllowUnhandledRequests(true)
+	apiServer.SetUnhandledRequestStatusCode(http.StatusInternalServerError)
+
+	accessToken := ocmsdk.MakeTokenString("Bearer", 15*time.Minute)
+	ssoServer.AppendHandlers(ocmsdk.RespondWithAccessToken(accessToken))
+
+	ocmLogger, err := ocmlogging.NewGoLoggerBuilder().Debug(false).Build()
+	g.Expect(err).ToNot(HaveOccurred())
+	connection, err := sdk.NewConnectionBuilder().
+		Logger(ocmLogger).
+		Tokens(accessToken).
+		URL(apiServer.URL()).
+		Build()
+	g.Expect(err).To(BeNil())
+	ocmClient := ocm.NewClientWithConnection(connection)
+
+	// GetOidcConfig, then GetAllClusters for HasAClusterUsingOidcProvider.
+	apiServer.RouteToHandler("GET", "/api/clusters_mgmt/v1/oidc_configs/test-oidc-id",
+		ocmsdk.RespondWithJSON(http.StatusOK, `{"id": "test-oidc-id", "issuer_url": "https://test.oidc.url"}`))
+	apiServer.RouteToHandler("DELETE", "/api/clusters_mgmt/v1/oidc_configs/test-oidc-id",
+		ocmsdk.RespondWithJSON(http.StatusOK, `{}`))
+	apiServer.RouteToHandler("GET", "/api/clusters_mgmt/v1/clusters",
+		ocmsdk.RespondWithJSON(http.StatusOK, `{"items": []}`))
+
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	ns, err := testEnv.CreateNamespace(ctx, fmt.Sprintf("test-ns-mixed-del-%s", testID))
+	g.Expect(err).ToNot(HaveOccurred())
+
+	roleConfigName := fmt.Sprintf("test-rosarole-mixed-del-%s", testID)
+	owner := fmt.Sprintf("%s/%s", ns.Name, roleConfigName)
+
+	// Account roles (prefix "bbbb") belong to this ROSARoleConfig; operator roles (prefix "aaaa")
+	// are owned by another one.
+	mockAWSClient := aws.NewMockClient(mockCtrl)
+	mockAWSClient.EXPECT().GetRoleByName(gomock.Any()).DoAndReturn(func(roleName string) (iamTypes.Role, error) {
+		tagOwner := owner
+		if strings.HasPrefix(roleName, "aaaa") {
+			tagOwner = "other-namespace/other-role-config"
+		}
+		return iamTypes.Role{
+			Arn:  awsSdk.String("arn:aws:iam::123456789012:role/" + roleName),
+			Tags: []iamTypes.Tag{ownershipTag(tagOwner)},
+		}, nil
+	}).AnyTimes()
+
+	// Only this ROSARoleConfig's own account roles may be deleted.
+	var deletedAccountRoles []string
+	mockAWSClient.EXPECT().DeleteAccountRole(gomock.Any(), "bbbb", true, false).DoAndReturn(
+		func(roleName string, _ string, _ bool, _ bool) error {
+			deletedAccountRoles = append(deletedAccountRoles, roleName)
+			return nil
+		}).AnyTimes()
+
+	// Its managed OIDC provider is its own and must still be cleaned up.
+	oidcProviderDeleted := false
+	mockAWSClient.EXPECT().DeleteOpenIDConnectProvider("arn:aws:iam::123456789012:oidc-provider/test-oidc-id").DoAndReturn(
+		func(_ string) error {
+			oidcProviderDeleted = true
+			return nil
+		}).Times(1)
+
+	// No DeleteOperatorRole expectation: gomock fails the test if a foreign operator role is
+	// deleted. HasAClusterUsingOperatorRolesPrefix must not be reached either.
+	mockAWSClient.EXPECT().GetCreator().Return(&aws.Creator{
+		ARN:       "arn:aws:iam::123456789012:user/test-user",
+		AccountID: "123456789012",
+		IsSTS:     false,
+	}, nil).AnyTimes()
+
+	rt := rosacli.NewRuntime()
+	rt.OCMClient = ocmClient
+	rt.AWSClient = mockAWSClient
+	rt.Creator = &aws.Creator{
+		ARN:       "arn:aws:iam::123456789012:user/test-user",
+		AccountID: "123456789012",
+		IsSTS:     false,
+	}
+
+	rosaRoleConfig := &expinfrav1.ROSARoleConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       roleConfigName,
+			Namespace:  ns.Name,
+			Finalizers: []string{expinfrav1.RosaRoleConfigFinalizer},
+		},
+		Spec: expinfrav1.ROSARoleConfigSpec{
+			AccountRoleConfig: expinfrav1.AccountRoleConfig{
+				Prefix:  "bbbb",
+				Version: "4.15.0",
+			},
+			OperatorRoleConfig: expinfrav1.OperatorRoleConfig{
+				Prefix: "aaaa",
+			},
+			OidcProviderType: expinfrav1.Managed,
+		},
+	}
+	createObject(g, rosaRoleConfig, ns.Name)
+	defer cleanupObject(g, rosaRoleConfig)
+
+	// Status is a subresource, so it has to be written separately from the create above.
+	rosaRoleConfig.Status = expinfrav1.ROSARoleConfigStatus{
+		OIDCID:          "test-oidc-id",
+		OIDCProviderARN: "arn:aws:iam::123456789012:oidc-provider/test-oidc-id",
+	}
+	g.Expect(testEnv.Client.Status().Update(ctx, rosaRoleConfig)).To(Succeed())
+
+	recorder := record.NewFakeRecorder(10)
+	reconciler := &ROSARoleConfigReconciler{
+		Client:         testEnv.Client,
+		Recorder:       recorder,
+		runtimeFactory: makeRuntimeFactory(rt),
+	}
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: rosaRoleConfig.Name, Namespace: rosaRoleConfig.Namespace}}
+
+	// Wait for the cache to serve the OIDC status before deleting, otherwise the reconciler would
+	// see an empty status and skip the OIDC cleanup this test is asserting on.
+	g.Eventually(func(g Gomega) {
+		got := &expinfrav1.ROSARoleConfig{}
+		g.Expect(testEnv.Client.Get(ctx, req.NamespacedName, got)).To(Succeed())
+		g.Expect(got.Status.OIDCID).To(Equal("test-oidc-id"))
+	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+
+	g.Expect(reconciler.Client.Delete(ctx, rosaRoleConfig)).To(Succeed())
+
+	g.Eventually(func(g Gomega) {
+		got := &expinfrav1.ROSARoleConfig{}
+		g.Expect(testEnv.Client.Get(ctx, req.NamespacedName, got)).To(Succeed())
+		g.Expect(got.DeletionTimestamp).ToNot(BeNil())
+	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+
+	_, errReconcile := reconciler.Reconcile(ctx, req)
+	g.Expect(errReconcile).ToNot(HaveOccurred())
+
+	// This ROSARoleConfig's own resources are gone...
+	g.Expect(deletedAccountRoles).To(ConsistOf(accountRoleNames("bbbb")))
+	g.Expect(oidcProviderDeleted).To(BeTrue(), "the OIDC provider this ROSARoleConfig created must be deleted")
+
+	// ...the foreign operator roles are reported as an event rather than on a ready condition
+	// that would vanish along with the CR...
+	g.Expect(recorder.Events).To(Receive(And(
+		ContainSubstring(expinfrav1.RosaRoleConfigOwnershipConflictReason),
+		ContainSubstring("aaaa"),
+	)))
+
+	// ...and only then is the CR allowed to go away.
+	g.Eventually(func(g Gomega) {
+		deleted := &expinfrav1.ROSARoleConfig{}
+		if err := reconciler.Client.Get(ctx, req.NamespacedName, deleted); err != nil {
+			return // Object fully deleted — desired state.
+		}
+		g.Expect(deleted.Finalizers).To(BeEmpty())
+	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+}
+
+// TestROSARoleConfigReconcileDeleteMissingRoles covers deleting a ROSARoleConfig whose IAM roles
+// are already gone from AWS. Such roles must not be handed to the delete calls: rosa's
+// DeleteAccountRole surfaces NoSuchEntity for a role that no longer exists and deleteAccountRoles
+// aggregates every error it sees, which would leave the finalizer stuck forever.
+func TestROSARoleConfigReconcileDeleteMissingRoles(t *testing.T) {
+	RegisterTestingT(t)
+	g := NewWithT(t)
+	ctx := context.TODO()
+
+	testID := generateTestID()
+
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	mockAWSClient := aws.NewMockClient(mockCtrl)
+	mockAWSClient.EXPECT().GetRoleByName(gomock.Any()).DoAndReturn(func(roleName string) (iamTypes.Role, error) {
+		return iamTypes.Role{}, &iamTypes.NoSuchEntityException{
+			Message: awsSdk.String(fmt.Sprintf("Role %s not found", roleName)),
+		}
+	}).AnyTimes()
+
+	// AWS behaves the same way for the delete calls, so reaching them at all wedges the finalizer.
+	deleteAttempts := 0
+	mockAWSClient.EXPECT().DeleteAccountRole(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(roleName string, _ string, _ bool, _ bool) error {
+			deleteAttempts++
+			return &iamTypes.NoSuchEntityException{Message: awsSdk.String(fmt.Sprintf("Role %s not found", roleName))}
+		}).AnyTimes()
+	mockAWSClient.EXPECT().DeleteOperatorRole(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(roleName string, _ bool, _ bool) (map[string]bool, error) {
+			deleteAttempts++
+			return nil, &iamTypes.NoSuchEntityException{Message: awsSdk.String(fmt.Sprintf("Role %s not found", roleName))}
+		}).AnyTimes()
+
+	mockAWSClient.EXPECT().GetCreator().Return(&aws.Creator{
+		ARN:       "arn:aws:iam::123456789012:user/test-user",
+		AccountID: "123456789012",
+		IsSTS:     false,
+	}, nil).AnyTimes()
+
+	rt := rosacli.NewRuntime()
+	rt.AWSClient = mockAWSClient
+	rt.Creator = &aws.Creator{
+		ARN:       "arn:aws:iam::123456789012:user/test-user",
+		AccountID: "123456789012",
+		IsSTS:     false,
+	}
+
+	ns, err := testEnv.CreateNamespace(ctx, fmt.Sprintf("test-ns-gone-del-%s", testID))
+	g.Expect(err).ToNot(HaveOccurred())
+
+	rosaRoleConfig := &expinfrav1.ROSARoleConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       fmt.Sprintf("test-rosarole-gone-del-%s", testID),
+			Namespace:  ns.Name,
+			Finalizers: []string{expinfrav1.RosaRoleConfigFinalizer},
+		},
+		Spec: expinfrav1.ROSARoleConfigSpec{
+			AccountRoleConfig: expinfrav1.AccountRoleConfig{
+				Prefix:  "gone",
+				Version: "4.15.0",
+			},
+			OperatorRoleConfig: expinfrav1.OperatorRoleConfig{
+				Prefix: "gone",
+			},
+			OidcProviderType: expinfrav1.Managed,
+		},
+		// No OIDC resources were recorded in status, so deleteOIDC has nothing to do either.
+	}
+	createObject(g, rosaRoleConfig, ns.Name)
+	defer cleanupObject(g, rosaRoleConfig)
+
+	recorder := record.NewFakeRecorder(10)
+	reconciler := &ROSARoleConfigReconciler{
+		Client:         testEnv.Client,
+		Recorder:       recorder,
+		runtimeFactory: makeRuntimeFactory(rt),
+	}
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: rosaRoleConfig.Name, Namespace: rosaRoleConfig.Namespace}}
+
+	g.Expect(reconciler.Client.Delete(ctx, rosaRoleConfig)).To(Succeed())
+
+	g.Eventually(func(g Gomega) {
+		got := &expinfrav1.ROSARoleConfig{}
+		g.Expect(testEnv.Client.Get(ctx, req.NamespacedName, got)).To(Succeed())
+		g.Expect(got.DeletionTimestamp).ToNot(BeNil())
+	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+
+	_, errReconcile := reconciler.Reconcile(ctx, req)
+	g.Expect(errReconcile).ToNot(HaveOccurred())
+
+	g.Expect(deleteAttempts).To(BeZero(), "roles that no longer exist must not be passed to the delete calls")
+
+	// Nothing was preserved, so no ownership conflict is reported.
+	g.Expect(recorder.Events).ToNot(Receive())
+
+	g.Eventually(func(g Gomega) {
+		deleted := &expinfrav1.ROSARoleConfig{}
+		if err := reconciler.Client.Get(ctx, req.NamespacedName, deleted); err != nil {
+			return // Object fully deleted — desired state.
+		}
+		g.Expect(deleted.Finalizers).To(BeEmpty(), "deletion must complete when the IAM roles are already gone")
+	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+}
+
+// TestROSARoleConfigRoleNamesMatchLookups pins the role sets that reconciliation tags and
+// deletion sweeps. Both are now derived from one lookup table per role kind, so this test fails
+// loudly if a suffix is added, renamed or dropped without the change being intended.
+func TestROSARoleConfigRoleNamesMatchLookups(t *testing.T) {
+	g := NewWithT(t)
+
+	g.Expect(operatorRoleNames("pfx")).To(Equal([]string{
+		"pfx" + expinfrav1.IngressOperatorARNSuffix,
+		"pfx" + expinfrav1.ImageRegistryARNSuffix,
+		"pfx" + expinfrav1.StorageARNSuffix,
+		"pfx" + expinfrav1.NetworkARNSuffix,
+		"pfx" + expinfrav1.KubeCloudControllerARNSuffix,
+		"pfx" + expinfrav1.NodePoolManagementARNSuffix,
+		"pfx" + expinfrav1.ControlPlaneOperatorARNSuffix,
+		"pfx" + expinfrav1.KMSProviderARNSuffix,
+	}))
+
+	g.Expect(accountRoleNames("pfx")).To(Equal([]string{
+		"pfx" + expinfrav1.HCPROSAInstallerRole,
+		"pfx" + expinfrav1.HCPROSASupportRole,
+		"pfx" + expinfrav1.HCPROSAWorkerRole,
+	}))
+
+	// Every lookup must target a distinct role and a distinct destination field, otherwise one
+	// role's ARN would silently overwrite another's.
+	operatorRef := rosacontrolplanev1.AWSRolesRef{}
+	assertLookupsAreDistinct(g, operatorRoleLookups("pfx", &operatorRef))
+
+	accountRef := expinfrav1.AccountRolesRef{}
+	assertLookupsAreDistinct(g, accountRoleLookups("pfx", &accountRef))
+}
+
+// assertLookupsAreDistinct checks that no role name and no ARN destination is repeated. The maps
+// are read directly rather than through HaveKey, which compares pointers by pointed-to value and
+// would treat every empty ARN field as the same key.
+func assertLookupsAreDistinct(g Gomega, lookups []roleNameLookup) {
+	names := map[string]bool{}
+	dests := map[*string]bool{}
+	for _, lk := range lookups {
+		g.Expect(names[lk.name]).To(BeFalse(), "duplicate role name %q", lk.name)
+		g.Expect(dests[lk.dest]).To(BeFalse(), "duplicate ARN destination for role %q", lk.name)
+		names[lk.name] = true
+		dests[lk.dest] = true
+	}
 }
 
 // fakeSTSAssumeRoleResponse returns valid STS AssumeRole XML for the fake STS httptest server.
@@ -1201,6 +1746,8 @@ func TestROSARoleConfigReconcileExistWithTrustPolicyExternalID(t *testing.T) {
 		iamTypes.Role{Arn: awsSdk.String("arn:aws:iam::123456789012:role/test-HCP-ROSA-Support-Role")}, nil).AnyTimes()
 	mockAWSClient.EXPECT().GetRoleByName("test-HCP-ROSA-Worker-Role").Return(
 		iamTypes.Role{Arn: awsSdk.String("arn:aws:iam::123456789012:role/test-HCP-ROSA-Worker-Role")}, nil).AnyTimes()
+
+	mockAWSClient.EXPECT().AddRoleTag(gomock.Any(), caparosa.ROSARoleConfigTagKey, gomock.Any()).Return(nil).AnyTimes()
 
 	mockAWSClient.EXPECT().GetCreator().Return(&aws.Creator{
 		ARN:       "arn:aws:iam::123456789012:user/test-user",

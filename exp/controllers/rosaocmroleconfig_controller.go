@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sync"
 
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/google/go-cmp/cmp"
 	rosaaws "github.com/openshift/rosa/pkg/aws"
 	rosalogging "github.com/openshift/rosa/pkg/logging"
@@ -188,6 +189,18 @@ func (r *ROSAOCMRoleConfigReconciler) reconcileOCMRole(_ context.Context, scope 
 
 	// If role exists, check link status
 	if roleExists {
+		// Claim the existing role before touching it any further. A role owned by a different
+		// ROSAOCMRoleConfig is never adopted, modified or linked.
+		if err := r.ensureRoleOwnership(scope, rt, roleName); err != nil {
+			if caparosa.IsOwnershipConflict(err) {
+				return r.markOwnershipConflict(scope, err), nil
+			}
+			v1beta1conditions.MarkFalse(ocmRoleConfig, expinfrav1.ROSAOCMRoleConfigReadyCondition,
+				expinfrav1.ROSAOCMRoleConfigReconciliationFailedReason, clusterv1beta1.ConditionSeverityError,
+				"Failed to verify role ownership: %s", err.Error())
+			return ctrl.Result{}, fmt.Errorf("failed to verify role ownership: %w", err)
+		}
+
 		ocmRoleConfig.Status.RoleARN = existingRoleARN
 		ocmRoleConfig.Status.OrganizationID = orgID
 
@@ -252,8 +265,23 @@ func (r *ROSAOCMRoleConfigReconciler) reconcileOCMRole(_ context.Context, scope 
 		return ctrl.Result{}, fmt.Errorf("failed to get or create OCM role: %w", err)
 	}
 
+	// Record what was just created before anything else can fail. The deferred PatchObject in
+	// Reconcile persists the status on every return path, so a later failure cannot lose track of
+	// the role and policies that now exist in AWS; without this, reconcileDelete would see an
+	// empty status, skip cleanup, and orphan them.
 	ocmRoleConfig.Status.RoleARN = roleARN
 	ocmRoleConfig.Status.OrganizationID = orgID
+
+	// Tag the role that was just created so a different ROSAOCMRoleConfig cannot adopt it later.
+	if err := r.ensureRoleOwnership(scope, rt, roleName); err != nil {
+		if caparosa.IsOwnershipConflict(err) {
+			return r.markOwnershipConflict(scope, err), nil
+		}
+		v1beta1conditions.MarkFalse(ocmRoleConfig, expinfrav1.ROSAOCMRoleConfigReadyCondition,
+			expinfrav1.ROSAOCMRoleConfigReconciliationFailedReason, clusterv1beta1.ConditionSeverityError,
+			"Failed to tag OCM role: %s", err.Error())
+		return ctrl.Result{}, fmt.Errorf("failed to tag OCM role: %w", err)
+	}
 
 	// Acquire per-organization mutex to prevent concurrent LinkOrgToRole races.
 	// Multiple ROSAOCMRoleConfigs with different AWS accounts can link to the same org,
@@ -311,6 +339,17 @@ func (r *ROSAOCMRoleConfigReconciler) reconcileDelete(_ context.Context, scope *
 		return fmt.Errorf("failed to parse role ARN: %w", err)
 	}
 
+	// An IAM role owned by a different ROSAOCMRoleConfig must never be unlinked or deleted. When a
+	// conflict is detected the AWS resources are left untouched and only the CR is removed.
+	conflict, err := r.ownedByAnotherOCMRoleConfig(scope, rt, roleName)
+	if err != nil {
+		return err
+	}
+	if conflict != nil {
+		scope.Info("Skipping OCM role deletion, the role is owned by another ROSAOCMRoleConfig", "conflict", conflict.Error())
+		return nil
+	}
+
 	if err := func() error {
 		// Acquire per-organization mutex to prevent concurrent unlink/link races.
 		// Multiple ROSAOCMRoleConfigs with different AWS accounts can link to the same org,
@@ -358,6 +397,61 @@ func (r *ROSAOCMRoleConfigReconciler) reconcileDelete(_ context.Context, scope *
 	}
 
 	return nil
+}
+
+// ocmRoleOwnership returns the rosa-ocm-role-config ownership tag written on the IAM role the
+// ROSAOCMRoleConfig owns. ROSAOCMRoleConfig is cluster-scoped, so the owner is the name alone.
+func ocmRoleOwnership(scope *scope.ROSAOCMRoleConfigScope) caparosa.Ownership {
+	return caparosa.NewROSAOCMRoleConfigOwnership(scope.ROSAOCMRoleConfig.Name)
+}
+
+// ensureRoleOwnership writes the ownership tag on the named IAM role when the tag is absent, and
+// returns a *caparosa.OwnershipConflictError when the role is already owned by a different
+// ROSAOCMRoleConfig. A role that does not exist yet is a no-op.
+func (r *ROSAOCMRoleConfigReconciler) ensureRoleOwnership(scope *scope.ROSAOCMRoleConfigScope, rt *rosacli.Runtime, roleName string) error {
+	role, err := rt.AWSClient.GetRoleByName(roleName)
+	if err != nil {
+		var notFound *iamtypes.NoSuchEntityException
+		if errors.As(err, &notFound) {
+			return nil
+		}
+		return err
+	}
+
+	return ocmRoleOwnership(scope).EnsureRoleTag(rt.AWSClient, roleName, role.Tags)
+}
+
+// ownedByAnotherOCMRoleConfig reports whether the named IAM role is tagged as owned by a different
+// ROSAOCMRoleConfig. It never writes tags.
+func (r *ROSAOCMRoleConfigReconciler) ownedByAnotherOCMRoleConfig(scope *scope.ROSAOCMRoleConfigScope, rt *rosacli.Runtime, roleName string) (*caparosa.OwnershipConflictError, error) {
+	role, err := rt.AWSClient.GetRoleByName(roleName)
+	if err != nil {
+		var notFound *iamtypes.NoSuchEntityException
+		if errors.As(err, &notFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	ownership := ocmRoleOwnership(scope)
+	if ownership.HasForeignTag(role.Tags) {
+		return &caparosa.OwnershipConflictError{Resource: roleName, Ownership: ownership}, nil
+	}
+
+	return nil, nil
+}
+
+// markOwnershipConflict records the ownership conflict on the ready condition and marks the
+// ROSAOCMRoleConfig as not ready. It returns the result the caller should reconcile with: the
+// conflict is not transient, so the object is requeued on the regular interval rather than being
+// reported as a reconcile error, in case the ROSAOCMRoleConfig that owns the role is deleted later.
+func (r *ROSAOCMRoleConfigReconciler) markOwnershipConflict(scope *scope.ROSAOCMRoleConfigScope, err error) ctrl.Result {
+	scope.Logger.Error(err, caparosa.ROSAOCMRoleConfigOwnershipConflictMessage)
+	v1beta1conditions.MarkFalse(scope.ROSAOCMRoleConfig, expinfrav1.ROSAOCMRoleConfigReadyCondition,
+		expinfrav1.ROSAOCMRoleConfigOwnershipConflictReason, clusterv1beta1.ConditionSeverityError,
+		"%s", caparosa.ROSAOCMRoleConfigOwnershipConflictMessage)
+
+	return ctrl.Result{RequeueAfter: defaultRequeueInterval}
 }
 
 func (r *ROSAOCMRoleConfigReconciler) convertProfile(profile expinfrav1.ROSAOCMRoleProfile) (ocmrole.RoleProfile, error) {

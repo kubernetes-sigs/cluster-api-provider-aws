@@ -90,6 +90,10 @@ const (
 
 	// RosaRoleConfigCreatedReason used to indicate that the RosaRoleConfig has been created.
 	RosaRoleConfigCreatedReason = "Created"
+
+	// RosaRoleConfigOwnershipConflictReason used to report that the AWS resources the
+	// RosaRoleConfig would create or adopt are tagged as owned by a different RosaRoleConfig.
+	RosaRoleConfigOwnershipConflictReason = "OwnershipConflict"
 )
 
 // ROSARoleConfigSpec defines the desired state of ROSARoleConfig

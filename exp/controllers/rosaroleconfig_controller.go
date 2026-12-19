@@ -172,6 +172,9 @@ func (r *ROSARoleConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	if err := r.reconcileAccountRoles(scope, rt); err != nil {
+		if rosa.IsOwnershipConflict(err) {
+			return r.markOwnershipConflict(scope, err), nil
+		}
 		v1beta1conditions.MarkFalse(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigReadyCondition, expinfrav1.RosaRoleConfigReconciliationFailedReason, clusterv1beta1.ConditionSeverityError, "Account Roles failure: %v", err)
 		return ctrl.Result{}, fmt.Errorf("account Roles: %w", err)
 	}
@@ -193,6 +196,9 @@ func (r *ROSARoleConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	if err := r.reconcileOperatorRoles(scope, rt); err != nil {
+		if rosa.IsOwnershipConflict(err) {
+			return r.markOwnershipConflict(scope, err), nil
+		}
 		v1beta1conditions.MarkFalse(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigReadyCondition, expinfrav1.RosaRoleConfigReconciliationFailedReason, clusterv1beta1.ConditionSeverityError, "Operator Roles failure: %v", err)
 		return ctrl.Result{}, fmt.Errorf("operator Roles: %w", err)
 	}
@@ -220,23 +226,109 @@ func (r *ROSARoleConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	return ctrl.Result{RequeueAfter: defaultRequeueInterval}, nil
 }
 
+// markOwnershipConflict records the ownership conflict on the ready condition and marks the
+// ROSARoleConfig as not ready. It returns the result the caller should reconcile with: the
+// conflict is not transient, so the object is requeued on the regular interval rather than being
+// reported as a reconcile error, in case the ROSARoleConfig that owns the roles is deleted later.
+func (r *ROSARoleConfigReconciler) markOwnershipConflict(scope *scope.RosaRoleConfigScope, err error) ctrl.Result {
+	scope.Logger.Error(err, rosa.ROSARoleConfigOwnershipConflictMessage)
+	v1beta1conditions.MarkFalse(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigReadyCondition,
+		expinfrav1.RosaRoleConfigOwnershipConflictReason, clusterv1beta1.ConditionSeverityError, "%s", rosa.ROSARoleConfigOwnershipConflictMessage)
+
+	return ctrl.Result{RequeueAfter: defaultRequeueInterval}
+}
+
+// roleConfigOwnership returns the rosa-role-config ownership tag written on every IAM role the
+// ROSARoleConfig owns.
+func roleConfigOwnership(scope *scope.RosaRoleConfigScope) rosa.Ownership {
+	return rosa.NewROSARoleConfigOwnership(scope.RosaRoleConfig.Namespace, scope.RosaRoleConfig.Name)
+}
+
 func (r *ROSARoleConfigReconciler) reconcileDelete(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime) error {
-	if err := r.deleteOperatorRoles(scope, rt); err != nil {
+	// AWS resources owned by a different ROSARoleConfig must never be deleted. When a conflict is
+	// detected the AWS resources are left untouched and only the CR is removed.
+	ownership := roleConfigOwnership(scope)
+
+	// Ownership is resolved per role rather than for the ROSARoleConfig as a whole. The account
+	// and operator role prefixes are independent, so one of them can be owned by another
+	// ROSARoleConfig while the rest of the resources genuinely belong to this one; skipping
+	// everything in that case would orphan the resources this ROSARoleConfig did create.
+	operatorRoles, foreignOperatorRoles, err := partitionRolesByOwnership(rt, ownership,
+		operatorRoleNames(scope.RosaRoleConfig.Spec.OperatorRoleConfig.Prefix))
+	if err != nil {
+		v1beta1conditions.MarkFalse(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigReadyCondition, expinfrav1.RosaRoleConfigDeletionFailedReason, clusterv1beta1.ConditionSeverityError, "Failed to verify operator role ownership: %v", err)
+		return err
+	}
+
+	accountRoles, foreignAccountRoles, err := partitionRolesByOwnership(rt, ownership,
+		accountRoleNames(scope.RosaRoleConfig.Spec.AccountRoleConfig.Prefix))
+	if err != nil {
+		v1beta1conditions.MarkFalse(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigReadyCondition, expinfrav1.RosaRoleConfigDeletionFailedReason, clusterv1beta1.ConditionSeverityError, "Failed to verify account role ownership: %v", err)
+		return err
+	}
+
+	if err := r.deleteOperatorRoles(scope, rt, operatorRoles); err != nil {
 		v1beta1conditions.MarkFalse(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigReadyCondition, expinfrav1.RosaRoleConfigDeletionFailedReason, clusterv1beta1.ConditionSeverityError, "Failed to delete operator roles: %v", err)
 		return err
 	}
 
+	// The OIDC config and provider are created by this ROSARoleConfig and recorded in its status,
+	// so they are never shared with another ROSARoleConfig and are always cleaned up here.
 	if err := r.deleteOIDC(scope, rt); err != nil {
 		v1beta1conditions.MarkFalse(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigReadyCondition, expinfrav1.RosaRoleConfigDeletionFailedReason, clusterv1beta1.ConditionSeverityError, "Failed to delete OIDC provider: %v", err)
 		return err
 	}
 
-	if err := r.deleteAccountRoles(scope, rt); err != nil {
+	if err := r.deleteAccountRoles(scope, rt, accountRoles); err != nil {
 		v1beta1conditions.MarkFalse(scope.RosaRoleConfig, expinfrav1.RosaRoleConfigReadyCondition, expinfrav1.RosaRoleConfigDeletionFailedReason, clusterv1beta1.ConditionSeverityError, "Failed to delete account roles: %v", err)
 		return err
 	}
 
+	// Everything this ROSARoleConfig owns is gone, so deletion succeeds. Roles belonging to
+	// another ROSARoleConfig were left untouched. This is recorded as an event rather than on the
+	// ready condition: the object is about to lose its finalizer, so a condition written here
+	// disappears with it, while the event outlives the ROSARoleConfig and tells the user which
+	// IAM roles were deliberately left behind.
+	if foreign := append(foreignAccountRoles, foreignOperatorRoles...); len(foreign) > 0 {
+		scope.Logger.Info("Preserved IAM roles owned by another ROSARoleConfig", "roles", foreign)
+		r.Recorder.Eventf(scope.RosaRoleConfig, corev1.EventTypeWarning, expinfrav1.RosaRoleConfigOwnershipConflictReason,
+			"Preserved IAM roles owned by another ROSARoleConfig: %v", foreign)
+	}
+
 	return nil
+}
+
+// partitionRolesByOwnership splits roleNames into the roles this ROSARoleConfig may delete and the
+// ones owned by a different ROSARoleConfig, which must be preserved. It never writes tags.
+//
+// Roles that exist but carry no ownership tag at all are reported as deletable, which keeps
+// deletion working for roles created before ownership tagging existed.
+//
+// Roles that no longer exist appear in neither list, because there is nothing left to delete.
+// Handing them to deleteAccountRoles instead would wedge the finalizer: rosa's DeleteAccountRole
+// surfaces the NoSuchEntity error raised for a role that is already gone, and deleteAccountRoles
+// aggregates every error it sees, so deletion would fail forever.
+func partitionRolesByOwnership(rt *rosacli.Runtime, ownership rosa.Ownership, roleNames []string) ([]string, []string, error) {
+	var deletable, foreign []string
+
+	for _, roleName := range roleNames {
+		role, err := rt.AWSClient.GetRoleByName(roleName)
+		if err != nil {
+			var notFound *iamtypes.NoSuchEntityException
+			if errors.As(err, &notFound) {
+				continue
+			}
+			return nil, nil, err
+		}
+
+		if ownership.HasForeignTag(role.Tags) {
+			foreign = append(foreign, roleName)
+			continue
+		}
+		deletable = append(deletable, roleName)
+	}
+
+	return deletable, foreign, nil
 }
 
 func (r *ROSARoleConfigReconciler) reconcileOperatorRoles(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime) error {
@@ -244,7 +336,7 @@ func (r *ROSARoleConfigReconciler) reconcileOperatorRoles(scope *scope.RosaRoleC
 
 	// Use targeted GetRoleByName lookups instead of ListOperatorRoles. ListOperatorRoles
 	// calls ListRoleTags for every IAM role in the account, which causes throttling.
-	operatorRolesRef, err := r.lookupOperatorRolesRef(rt, prefix)
+	operatorRolesRef, err := r.lookupOperatorRolesRef(rt, prefix, roleConfigOwnership(scope))
 	if err != nil {
 		return err
 	}
@@ -278,7 +370,9 @@ func (r *ROSARoleConfigReconciler) reconcileOperatorRoles(scope *scope.RosaRoleC
 		return err
 	}
 
-	operatorRolesRef, err = r.lookupOperatorRolesRef(rt, prefix)
+	// The lookup that follows creation writes the rosa-role-config ownership tag on every role
+	// that was just created, since a freshly created role carries no ownership tag yet.
+	operatorRolesRef, err = r.lookupOperatorRolesRef(rt, prefix, roleConfigOwnership(scope))
 	if err != nil {
 		return err
 	}
@@ -289,9 +383,20 @@ func (r *ROSARoleConfigReconciler) reconcileOperatorRoles(scope *scope.RosaRoleC
 
 // lookupOperatorRolesRef fetches each operator role ARN by its exact name using GetRoleByName.
 // This avoids ListOperatorRoles, which calls ListRoleTags for every IAM role in the account.
-func (r *ROSARoleConfigReconciler) lookupOperatorRolesRef(rt *rosacli.Runtime, prefix string) (v1beta2.AWSRolesRef, error) {
+func (r *ROSARoleConfigReconciler) lookupOperatorRolesRef(rt *rosacli.Runtime, prefix string, ownership rosa.Ownership) (v1beta2.AWSRolesRef, error) {
 	ref := v1beta2.AWSRolesRef{}
-	err := lookupRoleARNs(rt.AWSClient, []roleNameLookup{
+	err := lookupRoleARNs(rt.AWSClient, ownership, operatorRoleLookups(prefix, &ref))
+	return ref, err
+}
+
+// operatorRoleLookups returns every operator role a ROSARoleConfig with the given prefix owns,
+// each paired with the AWSRolesRef field that receives its ARN.
+//
+// This is the single source of truth for the operator role set: reconciliation tags exactly these
+// roles and deletion sweeps exactly these roles, so a suffix added here can never end up tagged
+// but never deleted, or deleted but never tagged.
+func operatorRoleLookups(prefix string, ref *v1beta2.AWSRolesRef) []roleNameLookup {
+	return []roleNameLookup{
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.IngressOperatorARNSuffix), &ref.IngressARN},
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.ImageRegistryARNSuffix), &ref.ImageRegistryARN},
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.StorageARNSuffix), &ref.StorageARN},
@@ -300,8 +405,41 @@ func (r *ROSARoleConfigReconciler) lookupOperatorRolesRef(rt *rosacli.Runtime, p
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.NodePoolManagementARNSuffix), &ref.NodePoolManagementARN},
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.ControlPlaneOperatorARNSuffix), &ref.ControlPlaneOperatorARN},
 		{fmt.Sprintf("%s%s", prefix, expinfrav1.KMSProviderARNSuffix), &ref.KMSProviderARN},
-	})
-	return ref, err
+	}
+}
+
+// accountRoleLookups returns every account role a ROSARoleConfig with the given prefix owns, each
+// paired with the AccountRolesRef field that receives its ARN. Like operatorRoleLookups, it is the
+// single source of truth for the account role set.
+func accountRoleLookups(prefix string, ref *expinfrav1.AccountRolesRef) []roleNameLookup {
+	return []roleNameLookup{
+		{fmt.Sprintf("%s%s", prefix, expinfrav1.HCPROSAInstallerRole), &ref.InstallerRoleARN},
+		{fmt.Sprintf("%s%s", prefix, expinfrav1.HCPROSASupportRole), &ref.SupportRoleARN},
+		{fmt.Sprintf("%s%s", prefix, expinfrav1.HCPROSAWorkerRole), &ref.WorkerRoleARN},
+	}
+}
+
+// operatorRoleNames returns the names of every operator role a ROSARoleConfig with the given
+// prefix owns.
+func operatorRoleNames(prefix string) []string {
+	return roleNamesOf(operatorRoleLookups(prefix, &v1beta2.AWSRolesRef{}))
+}
+
+// accountRoleNames returns the names of every account role a ROSARoleConfig with the given prefix
+// owns.
+func accountRoleNames(prefix string) []string {
+	return roleNamesOf(accountRoleLookups(prefix, &expinfrav1.AccountRolesRef{}))
+}
+
+// roleNamesOf extracts the role names from a lookup table, for callers that address the roles
+// without having an ARN destination to fill in.
+func roleNamesOf(lookups []roleNameLookup) []string {
+	names := make([]string, 0, len(lookups))
+	for _, lk := range lookups {
+		names = append(names, lk.name)
+	}
+
+	return names
 }
 
 func (r *ROSARoleConfigReconciler) reconcileOIDC(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime) error {
@@ -370,7 +508,7 @@ func (r *ROSARoleConfigReconciler) reconcileAccountRoles(scope *scope.RosaRoleCo
 
 	// Use targeted GetRoleByName lookups instead of ListAccountRoles. ListAccountRoles
 	// calls ListRoleTags for every IAM role in the account, which causes throttling.
-	accountRolesRef, err := r.lookupAccountRolesRef(rt, prefix)
+	accountRolesRef, err := r.lookupAccountRolesRef(rt, prefix, roleConfigOwnership(scope))
 	if err != nil {
 		return err
 	}
@@ -392,7 +530,9 @@ func (r *ROSARoleConfigReconciler) reconcileAccountRoles(scope *scope.RosaRoleCo
 		return err
 	}
 
-	accountRolesRef, err = r.lookupAccountRolesRef(rt, prefix)
+	// The lookup that follows creation writes the rosa-role-config ownership tag on every role
+	// that was just created, since a freshly created role carries no ownership tag yet.
+	accountRolesRef, err = r.lookupAccountRolesRef(rt, prefix, roleConfigOwnership(scope))
 	if err != nil {
 		return err
 	}
@@ -403,20 +543,20 @@ func (r *ROSARoleConfigReconciler) reconcileAccountRoles(scope *scope.RosaRoleCo
 
 // lookupAccountRolesRef fetches each account role ARN by its exact name using GetRoleByName.
 // This avoids ListAccountRoles, which calls ListRoleTags for every IAM role in the account.
-func (r *ROSARoleConfigReconciler) lookupAccountRolesRef(rt *rosacli.Runtime, prefix string) (expinfrav1.AccountRolesRef, error) {
+func (r *ROSARoleConfigReconciler) lookupAccountRolesRef(rt *rosacli.Runtime, prefix string, ownership rosa.Ownership) (expinfrav1.AccountRolesRef, error) {
 	ref := expinfrav1.AccountRolesRef{}
-	err := lookupRoleARNs(rt.AWSClient, []roleNameLookup{
-		{fmt.Sprintf("%s%s", prefix, expinfrav1.HCPROSAInstallerRole), &ref.InstallerRoleARN},
-		{fmt.Sprintf("%s%s", prefix, expinfrav1.HCPROSASupportRole), &ref.SupportRoleARN},
-		{fmt.Sprintf("%s%s", prefix, expinfrav1.HCPROSAWorkerRole), &ref.WorkerRoleARN},
-	})
+	err := lookupRoleARNs(rt.AWSClient, ownership, accountRoleLookups(prefix, &ref))
 	return ref, err
 }
 
 // lookupRoleARNs calls GetRoleByName for each entry and writes the ARN into dest.
 // Roles that do not yet exist are silently skipped; any other error is returned immediately.
 // This avoids List*Roles calls that enumerate every IAM role and call ListRoleTags per role.
-func lookupRoleARNs(awsClient aws.Client, lookups []roleNameLookup) error {
+//
+// Every role that does exist is checked against ownership: the rosa-role-config tag is written
+// when missing, and a *rosa.OwnershipConflictError is returned when it names a different
+// ROSARoleConfig.
+func lookupRoleARNs(awsClient aws.Client, ownership rosa.Ownership, lookups []roleNameLookup) error {
 	for _, lk := range lookups {
 		role, err := awsClient.GetRoleByName(lk.name)
 		if err != nil {
@@ -426,6 +566,9 @@ func lookupRoleARNs(awsClient aws.Client, lookups []roleNameLookup) error {
 			}
 			return err
 		}
+		if err := ownership.EnsureRoleTag(awsClient, lk.name, role.Tags); err != nil {
+			return err
+		}
 		if role.Arn != nil {
 			*lk.dest = *role.Arn
 		}
@@ -433,15 +576,11 @@ func lookupRoleARNs(awsClient aws.Client, lookups []roleNameLookup) error {
 	return nil
 }
 
-func (r *ROSARoleConfigReconciler) deleteAccountRoles(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime) error {
-	// list all account role names.
+// deleteAccountRoles deletes the given account roles, which the caller has already filtered down
+// to the ones this ROSARoleConfig owns.
+func (r *ROSARoleConfigReconciler) deleteAccountRoles(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime, roleNames []string) error {
 	prefix := scope.RosaRoleConfig.Spec.AccountRoleConfig.Prefix
 	hasSharedVpcPolicies := scope.RosaRoleConfig.Spec.AccountRoleConfig.SharedVPCConfig.IsSharedVPC()
-	roleNames := []string{
-		fmt.Sprintf("%s%s", prefix, expinfrav1.HCPROSAInstallerRole),
-		fmt.Sprintf("%s%s", prefix, expinfrav1.HCPROSASupportRole),
-		fmt.Sprintf("%s%s", prefix, expinfrav1.HCPROSAWorkerRole),
-	}
 
 	var errs []error
 	for _, roleName := range roleNames {
@@ -478,24 +617,20 @@ func (r *ROSARoleConfigReconciler) deleteOIDC(scope *scope.RosaRoleConfigScope, 
 	return nil
 }
 
-func (r *ROSARoleConfigReconciler) deleteOperatorRoles(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime) error {
+// deleteOperatorRoles deletes the given operator roles, which the caller has already filtered down
+// to the ones this ROSARoleConfig owns.
+func (r *ROSARoleConfigReconciler) deleteOperatorRoles(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime, roleNames []string) error {
+	// Nothing of ours under this prefix: leave the prefix, and the clusters that may be using it,
+	// entirely alone.
+	if len(roleNames) == 0 {
+		return nil
+	}
+
 	prefix := scope.RosaRoleConfig.Spec.OperatorRoleConfig.Prefix
 	if usedOperatorRoles, err := rt.OCMClient.HasAClusterUsingOperatorRolesPrefix(prefix); err != nil {
 		return err
 	} else if usedOperatorRoles {
 		return fmt.Errorf("operator Roles with Prefix '%s' are in use cannot be deleted", prefix)
-	}
-
-	// list all operator role names.
-	roleNames := []string{
-		fmt.Sprintf("%s%s", prefix, expinfrav1.ControlPlaneOperatorARNSuffix),
-		fmt.Sprintf("%s%s", prefix, expinfrav1.ImageRegistryARNSuffix),
-		fmt.Sprintf("%s%s", prefix, expinfrav1.IngressOperatorARNSuffix),
-		fmt.Sprintf("%s%s", prefix, expinfrav1.KMSProviderARNSuffix),
-		fmt.Sprintf("%s%s", prefix, expinfrav1.KubeCloudControllerARNSuffix),
-		fmt.Sprintf("%s%s", prefix, expinfrav1.NetworkARNSuffix),
-		fmt.Sprintf("%s%s", prefix, expinfrav1.NodePoolManagementARNSuffix),
-		fmt.Sprintf("%s%s", prefix, expinfrav1.StorageARNSuffix),
 	}
 
 	allSharedVpcPoliciesNotDeleted := make(map[string]bool)
