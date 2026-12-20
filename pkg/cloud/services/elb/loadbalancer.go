@@ -1666,38 +1666,66 @@ func (s *Service) reconcileELBTags(ctx context.Context, lb *infrav1.LoadBalancer
 }
 
 func (s *Service) reconcileV2LBTags(ctx context.Context, lb *infrav1.LoadBalancer, desiredTags map[string]string) error {
+	return s.applyV2Tags(ctx, lb.ARN, lb.Tags, desiredTags)
+}
+
+// maxDescribeTagsResources is the maximum number of resources that a single ELBv2 DescribeTags call accepts.
+const maxDescribeTagsResources = 20
+
+// reconcileV2ResourceTags makes the tags of the given ELBv2 resources match the desired tags.
+func (s *Service) reconcileV2ResourceTags(ctx context.Context, arns []string, desiredTags map[string]string) error {
+	for start := 0; start < len(arns); start += maxDescribeTagsResources {
+		end := min(start+maxDescribeTagsResources, len(arns))
+		output, err := s.ELBV2Client.DescribeTags(ctx, &elbv2.DescribeTagsInput{
+			ResourceArns: arns[start:end],
+		})
+		if err != nil {
+			return errors.Wrap(err, "failed to describe tags")
+		}
+		for _, td := range output.TagDescriptions {
+			arn := aws.ToString(td.ResourceArn)
+			if err := s.applyV2Tags(ctx, arn, converters.V2TagsToMap(td.Tags), desiredTags); err != nil {
+				return errors.Wrapf(err, "failed to update tags of %q", arn)
+			}
+		}
+	}
+	return nil
+}
+
+// applyV2Tags adds, updates and removes tags on an ELBv2 resource so that currentTags become desiredTags.
+func (s *Service) applyV2Tags(ctx context.Context, arn string, currentTags, desiredTags map[string]string) error {
 	addTagsInput := &elbv2.AddTagsInput{
-		ResourceArns: []string{lb.ARN},
+		ResourceArns: []string{arn},
 	}
 
 	removeTagsInput := &elbv2.RemoveTagsInput{
-		ResourceArns: []string{lb.ARN},
+		ResourceArns: []string{arn},
 	}
-
-	currentTags := infrav1.Tags(lb.Tags)
 
 	for k, v := range desiredTags {
 		if val, ok := currentTags[k]; !ok || val != v {
-			s.scope.Trace("adding tag to load balancer", "elb-name", lb.Name, "key", k, "value", v)
+			s.scope.Trace("adding tag", "arn", arn, "key", k, "value", v)
 			addTagsInput.Tags = append(addTagsInput.Tags, elbv2types.Tag{Key: aws.String(k), Value: aws.String(v)})
 		}
 	}
 
 	for k := range currentTags {
 		if _, ok := desiredTags[k]; !ok {
-			s.scope.Trace("removing tag from load balancer", "elb-name", lb.Name, "key", k)
+			s.scope.Trace("removing tag", "arn", arn, "key", k)
 			removeTagsInput.TagKeys = append(removeTagsInput.TagKeys, k)
+		}
+	}
+
+	// Remove tags first, so that adding tags does not exceed the tag limit of the resource
+	// when the tags to remove make room for the tags to add.
+	if len(removeTagsInput.TagKeys) > 0 {
+		if _, err := s.ELBV2Client.RemoveTags(ctx, removeTagsInput); err != nil {
+			return err
 		}
 	}
 
 	if len(addTagsInput.Tags) > 0 {
 		if _, err := s.ELBV2Client.AddTags(ctx, addTagsInput); err != nil {
-			return err
-		}
-	}
-
-	if len(removeTagsInput.TagKeys) > 0 {
-		if _, err := s.ELBV2Client.RemoveTags(ctx, removeTagsInput); err != nil {
 			return err
 		}
 	}
@@ -1729,6 +1757,9 @@ func (s *Service) reconcileTargetGroupsAndListeners(ctx context.Context, lbARN s
 
 	createdTargetGroups := make([]*elbv2types.TargetGroup, 0, len(spec.ELBListeners))
 	createdListeners := make([]*elbv2types.Listener, 0, len(spec.ELBListeners))
+	// ARNs of the target groups and listeners that already exist. They got their tags when they were created,
+	// so the tags have to be reconciled to pick up later changes.
+	existingARNs := make([]string, 0, 2*len(spec.ELBListeners))
 
 	// TODO(Skarlso): Add options to set up SSL.
 	// https://github.com/kubernetes-sigs/cluster-api-provider-aws/issues/3899
@@ -1740,6 +1771,9 @@ func (s *Service) reconcileTargetGroupsAndListeners(ctx context.Context, lbARN s
 				group = &g
 				break
 			}
+		}
+		if group != nil {
+			existingARNs = append(existingARNs, aws.ToString(group.TargetGroupArn))
 		}
 		// create the target group first
 		if group == nil {
@@ -1795,7 +1829,13 @@ func (s *Service) reconcileTargetGroupsAndListeners(ctx context.Context, lbARN s
 				return nil, nil, err
 			}
 			createdListeners = append(createdListeners, listener)
+		} else {
+			existingARNs = append(existingARNs, aws.ToString(listener.ListenerArn))
 		}
+	}
+
+	if err := s.reconcileV2ResourceTags(ctx, existingARNs, spec.Tags); err != nil {
+		return nil, nil, errors.Wrap(err, "failed to reconcile tags for target groups and listeners")
 	}
 
 	return createdTargetGroups, createdListeners, nil
