@@ -88,7 +88,17 @@ func (s *Service) ReconcileLaunchTemplate(
 		return nil, err
 	}
 
-	imageID, err := ec2svc.DiscoverLaunchTemplateAMI(ctx, scope)
+	// EKS selects the AMI if the launch template has none. EKS cannot switch an existing node group
+	// between both modes, so an existing launch template keeps its mode.
+	var imageID *string
+	switch {
+	case launchTemplate != nil && launchTemplate.AMI.ID == nil && !scope.IsAMIManagedByEKS():
+		err = errors.New("cannot add an AMI to an existing launch template without one, create a new node group instead")
+	case scope.IsAMIManagedByEKS() && (launchTemplate == nil || launchTemplate.AMI.ID == nil):
+		// EKS selects the AMI.
+	default:
+		imageID, err = ec2svc.DiscoverLaunchTemplateAMI(ctx, scope)
+	}
 	if err != nil {
 		v1beta1conditions.MarkFalse(scope.GetSetter(), expinfrav1.LaunchTemplateReadyCondition, expinfrav1.LaunchTemplateCreateFailedReason, clusterv1beta1.ConditionSeverityError, "%s", err.Error())
 		return nil, err
@@ -237,7 +247,7 @@ func (s *Service) ReconcileLaunchTemplate(
 		return nil, err
 	}
 
-	amiChanged := *imageID != *launchTemplate.AMI.ID
+	amiChanged := aws.ToString(imageID) != aws.ToString(launchTemplate.AMI.ID)
 
 	// `launchTemplateUserDataSecretKey` can be nil since it comes from a tag on the launch template
 	// which may not exist in older launch templates created by older CAPA versions.
@@ -684,12 +694,17 @@ func (s *Service) createLaunchTemplateData(scope scope.LaunchTemplateScope, imag
 
 	// Set up root volume
 	if lt.RootVolume != nil {
-		rootDeviceName, err := s.checkRootVolume(lt.RootVolume, *data.ImageId)
-		if err != nil {
-			return nil, err
-		}
+		if imageID != nil {
+			rootDeviceName, err := s.checkRootVolume(lt.RootVolume, *imageID)
+			if err != nil {
+				return nil, err
+			}
 
-		lt.RootVolume.DeviceName = aws.ToString(rootDeviceName)
+			lt.RootVolume.DeviceName = aws.ToString(rootDeviceName)
+		} else if lt.RootVolume.DeviceName == "" {
+			// Without an AMI the root device name cannot be looked up.
+			return nil, errors.New("rootVolume.deviceName must be set when the launch template has no AMI")
+		}
 
 		req := volumeToLaunchTemplateBlockDeviceMappingRequest(lt.RootVolume)
 		blockDeviceMappings = append(blockDeviceMappings, *req)

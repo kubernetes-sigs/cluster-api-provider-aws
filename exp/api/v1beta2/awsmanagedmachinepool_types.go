@@ -220,6 +220,20 @@ type AWSManagedMachinePoolSpec struct {
 	NodeRepairConfig *NodeRepairConfig `json:"nodeRepairConfig,omitempty"`
 }
 
+// IsAMIManagedByEKS returns true if EKS selects the AMI from AMIType. This is the case if AMIType is
+// not CUSTOM and AWSLaunchTemplate does not select an AMI by ID, filters or lookup.
+func (s *AWSManagedMachinePoolSpec) IsAMIManagedByEKS() bool {
+	if s.AMIType == nil || *s.AMIType == Custom {
+		return false
+	}
+	lt := s.AWSLaunchTemplate
+	if lt == nil {
+		return true
+	}
+	return lt.AMI.ID == nil && len(lt.AMI.Filters) == 0 && lt.AMI.EKSOptimizedLookupType == nil &&
+		lt.ImageLookupFormat == "" && lt.ImageLookupOrg == "" && lt.ImageLookupBaseOS == ""
+}
+
 // ManagedMachinePoolScaling specifies scaling options.
 type ManagedMachinePoolScaling struct {
 	MinSize *int32 `json:"minSize,omitempty"`

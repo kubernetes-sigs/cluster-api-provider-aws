@@ -40,6 +40,7 @@ type LaunchTemplateScope interface {
 	GetRawBootstrapData() ([]byte, string, *types.NamespacedName, error)
 
 	IsEKSManaged() bool
+	IsAMIManagedByEKS() bool
 	AdditionalTags() infrav1.Tags
 
 	GetObjectMeta() *metav1.ObjectMeta
