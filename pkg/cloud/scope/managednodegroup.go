@@ -382,6 +382,11 @@ func (s *ManagedMachinePoolScope) IsEKSManaged() bool {
 	return true
 }
 
+// IsAMIManagedByEKS returns true if EKS selects the AMI from spec.amiType.
+func (s *ManagedMachinePoolScope) IsAMIManagedByEKS() bool {
+	return s.ManagedMachinePool.Spec.IsAMIManagedByEKS()
+}
+
 // GetLaunchTemplateIDStatus returns the launch template ID status.
 func (s *ManagedMachinePoolScope) GetLaunchTemplateIDStatus() string {
 	if s.ManagedMachinePool.Status.LaunchTemplateID != nil {

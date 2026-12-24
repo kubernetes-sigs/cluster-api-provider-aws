@@ -47,6 +47,38 @@ clusterctl generate cluster my-cluster --kubernetes-version v1.22.0 --flavor eks
 
 The template used for this [flavor](https://cluster-api.sigs.k8s.io/clusterctl/commands/generate-cluster.html#flavors) is located [here](https://github.com/kubernetes-sigs/cluster-api-provider-aws/blob/main/templates/cluster-template-eks-managedmachinepool.yaml).
 
+### Launch templates with an EKS-selected AMI
+
+If `awsLaunchTemplate` is set, `amiType` is not `CUSTOM` and `awsLaunchTemplate` does not select an AMI (`ami.id`, `ami.filters`, `ami.eksLookupType` or `imageLookup*`), CAPA creates the launch template without an AMI. EKS then selects the AMI from `amiType` and merges the launch template user data, taken from the secret in `MachinePool.spec.template.spec.bootstrap.dataSecretName`, with its own. See [Customize managed nodes with launch templates](https://docs.aws.amazon.com/eks/latest/userguide/launch-templates.html#launch-template-user-data) for the format.
+
+For example, to set kubelet configuration on Amazon Linux 2023 nodes:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: capa-mmp-0-userdata
+stringData:
+  value: |
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed; boundary="BOUNDARY"
+
+    --BOUNDARY
+    Content-Type: application/node.eks.aws
+
+    apiVersion: node.eks.aws/v1alpha1
+    kind: NodeConfig
+    spec:
+      kubelet:
+        config:
+          registryPullQPS: 20
+    --BOUNDARY--
+```
+
+Set `awsLaunchTemplate.rootVolume.deviceName` if you set `awsLaunchTemplate.rootVolume`, because it cannot be looked up without an AMI.
+
+EKS cannot switch an existing node group between an AMI in the launch template and an AMI selected by EKS. An existing launch template with an AMI keeps it, and adding an AMI to an existing launch template without one is an error. Create a new `AWSManagedMachinePool` instead.
+
 
 ## Examples
 
