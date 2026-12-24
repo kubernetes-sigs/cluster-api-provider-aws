@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -82,6 +83,10 @@ type testHarness struct {
 	mockCtrl      *gomock.Controller
 	testCtx       context.Context //nolint:containedctx // test helper struct
 	ocmRoleConfig *expinfrav1.ROSAOCMRoleConfig
+
+	// taggedRoles records the ownership tags written through expectOwnershipTagging,
+	// keyed by IAM role name.
+	taggedRoles map[string]string
 }
 
 func newTestHarness(t *testing.T) *testHarness {
@@ -243,6 +248,17 @@ func (h *testHarness) setupOCMUnlinkDelete(callbackPtr *bool) {
 			ocmsdk.RespondWithJSON(http.StatusNoContent, `{}`)(w, r)
 		},
 	)
+}
+
+// expectOwnershipTagging allows the reconciler to write the rosa-ocm-role-config ownership tag on
+// a role that does not carry it yet, and records which roles were tagged with which owner.
+func (h *testHarness) expectOwnershipTagging(mockAWSClient *aws.MockClient) {
+	h.taggedRoles = map[string]string{}
+	mockAWSClient.EXPECT().AddRoleTag(gomock.Any(), caparosa.ROSAOCMRoleConfigTagKey, gomock.Any()).DoAndReturn(
+		func(roleName string, _ string, value string) error {
+			h.taggedRoles[roleName] = value
+			return nil
+		}).AnyTimes()
 }
 
 // buildReconciler creates a reconciler with the given AWS client.
@@ -429,6 +445,7 @@ func TestROSAOCMRoleConfigReconcileExist(t *testing.T) {
 
 	// Setup AWS mocks - role already exists (standard profile)
 	mockAWSClient := aws.NewMockClient(h.mockCtrl)
+	h.expectOwnershipTagging(mockAWSClient)
 	mockAWSClient.EXPECT().CheckRoleExists(fmt.Sprintf("test-OCM-Role-%s", h.externalID)).Return(
 		true,
 		fmt.Sprintf("arn:aws:iam::%s:role/test-OCM-Role-%s", h.accountID, h.externalID),
@@ -463,6 +480,11 @@ func TestROSAOCMRoleConfigReconcileExist(t *testing.T) {
 		g.Expect(readyCondition).ToNot(BeNil())
 		g.Expect(readyCondition.Status).To(Equal(corev1.ConditionTrue))
 	}).WithTimeout(30 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
+
+	// The adopted role carries no ownership tag, so the reconciler must have claimed it.
+	// ROSAOCMRoleConfig is cluster-scoped, so the owner is the name alone.
+	h.g.Expect(h.taggedRoles).To(HaveKeyWithValue(
+		fmt.Sprintf("test-OCM-Role-%s", h.externalID), h.ocmRoleConfig.Name))
 }
 
 func TestROSAOCMRoleConfigSetUpRuntimeWithExpiredAWSCredentials(t *testing.T) {
@@ -614,6 +636,7 @@ func TestROSAOCMRoleConfigRoleConflict(t *testing.T) {
 
 	// Setup AWS mocks - role exists
 	mockAWSClient := aws.NewMockClient(h.mockCtrl)
+	h.expectOwnershipTagging(mockAWSClient)
 	mockAWSClient.EXPECT().CheckRoleExists(fmt.Sprintf("test-OCM-Role-%s", h.externalID)).Return(
 		true,
 		fmt.Sprintf("arn:aws:iam::%s:role/test-OCM-Role-%s", h.accountID, h.externalID),
@@ -746,6 +769,7 @@ func TestROSAOCMRoleConfigAdminProfile(t *testing.T) {
 
 	// Setup AWS mocks
 	mockAWSClient := aws.NewMockClient(h.mockCtrl)
+	h.expectOwnershipTagging(mockAWSClient)
 	mockAWSClient.EXPECT().CheckRoleExists(fmt.Sprintf("test-OCM-Role-%s", h.externalID)).Return(
 		true,
 		fmt.Sprintf("arn:aws:iam::%s:role/test-OCM-Role-%s", h.accountID, h.externalID),
@@ -792,6 +816,7 @@ func TestROSAOCMRoleConfigAdminTagSelfHealing(t *testing.T) {
 
 	// Setup AWS mocks - role exists with admin policy but NO admin tag (self-healing scenario)
 	mockAWSClient := aws.NewMockClient(h.mockCtrl)
+	h.expectOwnershipTagging(mockAWSClient)
 	mockAWSClient.EXPECT().CheckRoleExists(fmt.Sprintf("test-OCM-Role-%s", h.externalID)).Return(
 		true,
 		fmt.Sprintf("arn:aws:iam::%s:role/test-OCM-Role-%s", h.accountID, h.externalID),
@@ -844,6 +869,7 @@ func TestROSAOCMRoleConfigDeleteNoRoleLinked(t *testing.T) {
 
 	// Setup AWS mocks
 	mockAWSClient := aws.NewMockClient(h.mockCtrl)
+	h.expectOwnershipTagging(mockAWSClient)
 	mockAWSClient.EXPECT().CheckRoleExists(fmt.Sprintf("test-OCM-Role-%s", h.externalID)).Return(
 		true,
 		fmt.Sprintf("arn:aws:iam::%s:role/test-OCM-Role-%s", h.accountID, h.externalID),
@@ -899,6 +925,7 @@ func TestROSAOCMRoleConfigDeleteLinkedRole(t *testing.T) {
 
 	// Setup AWS mocks
 	mockAWSClient := aws.NewMockClient(h.mockCtrl)
+	h.expectOwnershipTagging(mockAWSClient)
 	mockAWSClient.EXPECT().CheckRoleExists(fmt.Sprintf("test-OCM-Role-%s", h.externalID)).Return(
 		true,
 		fmt.Sprintf("arn:aws:iam::%s:role/test-OCM-Role-%s", h.accountID, h.externalID),
@@ -942,6 +969,295 @@ func TestROSAOCMRoleConfigDeleteLinkedRole(t *testing.T) {
 	h.g.Expect(unlinkCalled).To(BeTrue(), "OCM role should be unlinked")
 }
 
+// TestROSAOCMRoleConfigCreateRecordsStatusWhenTaggingFails verifies that a role created by
+// GetOrCreateOCMRole is recorded in the status even when the subsequent ownership tagging fails.
+// Without that, a delete issued before a successful retry would see an empty status, skip cleanup
+// and orphan the role and its policies in AWS.
+func TestROSAOCMRoleConfigCreateRecordsStatusWhenTaggingFails(t *testing.T) {
+	h := newTestHarness(t)
+
+	h.setupOCMCurrentAccount()
+	h.setupOCMPoliciesHandler()
+	h.setupOCMLinkCheck(false)
+	h.setupOCMLinkPost()
+
+	roleName := fmt.Sprintf("test-OCM-Role-%s", h.externalID)
+	roleARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", h.accountID, roleName)
+
+	awsClient := h.buildAWSClientWithSDKMocks(
+		func(mockIamClient *rosaMocks.MockIamApiClient) {
+			// The role does not exist until CreateRole runs, after which the ownership check can
+			// read it back and attempt to tag it.
+			created := false
+			mockIamClient.EXPECT().GetRole(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, _ *iamv2.GetRoleInput, _ ...func(*iamv2.Options)) (*iamv2.GetRoleOutput, error) {
+					if !created {
+						return nil, &iamTypes.NoSuchEntityException{
+							Message: awsSdk.String("The role with name " + roleName + " does not exist."),
+						}
+					}
+					return &iamv2.GetRoleOutput{Role: &iamTypes.Role{
+						RoleName: awsSdk.String(roleName),
+						Arn:      awsSdk.String(roleARN),
+					}}, nil
+				}).AnyTimes()
+
+			mockIamClient.EXPECT().CreateRole(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, _ *iamv2.CreateRoleInput, _ ...func(*iamv2.Options)) (*iamv2.CreateRoleOutput, error) {
+					created = true
+					return &iamv2.CreateRoleOutput{Role: &iamTypes.Role{
+						RoleName: awsSdk.String(roleName),
+						Arn:      awsSdk.String(roleARN),
+					}}, nil
+				}).AnyTimes()
+
+			mockIamClient.EXPECT().GetPolicy(gomock.Any(), gomock.Any()).Return(nil, &iamTypes.NoSuchEntityException{
+				Message: awsSdk.String("The policy does not exist."),
+			}).AnyTimes()
+			mockIamClient.EXPECT().CreatePolicy(gomock.Any(), gomock.Any()).Return(&iamv2.CreatePolicyOutput{
+				Policy: &iamTypes.Policy{
+					PolicyName: awsSdk.String(roleName + "-Policy"),
+					Arn:        awsSdk.String(fmt.Sprintf("arn:aws:iam::%s:policy/%s-Policy", h.accountID, roleName)),
+				},
+			}, nil).AnyTimes()
+			mockIamClient.EXPECT().AttachRolePolicy(gomock.Any(), gomock.Any()).Return(&iamv2.AttachRolePolicyOutput{}, nil).AnyTimes()
+
+			// Role creation tags the role itself; only the ownership tag write fails.
+			mockIamClient.EXPECT().TagRole(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, params *iamv2.TagRoleInput, _ ...func(*iamv2.Options)) (*iamv2.TagRoleOutput, error) {
+					for _, roleTag := range params.Tags {
+						if awsSdk.ToString(roleTag.Key) == caparosa.ROSAOCMRoleConfigTagKey {
+							return nil, errors.New("simulated IAM tagging failure")
+						}
+					}
+					return &iamv2.TagRoleOutput{}, nil
+				}).AnyTimes()
+		},
+		func(mockSTSClient *rosaMocks.MockStsApiClient) {
+			mockSTSClient.EXPECT().GetCallerIdentity(gomock.Any(), gomock.Any()).Return(&stsv2.GetCallerIdentityOutput{
+				Arn:     awsSdk.String(fmt.Sprintf("arn:aws:iam::%s:user/test-user", h.accountID)),
+				Account: awsSdk.String(h.accountID),
+				UserId:  awsSdk.String("test-user-id"),
+			}, nil).AnyTimes()
+		},
+	)
+
+	h.createOCMRoleConfigWithFinalizer("test-ocm-role-tagfail", expinfrav1.ROSAOCMRoleProfileStandard)
+	reconciler := h.buildReconciler(awsClient)
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: h.ocmRoleConfig.Name}}
+
+	// The reconciler reads through the manager's cache, which lags the create above. Reconciling
+	// before the object lands there would be a no-op NotFound pass, and this test only gets one.
+	h.g.Eventually(func(g Gomega) {
+		g.Expect(reconciler.Client.Get(h.testCtx, req.NamespacedName, &expinfrav1.ROSAOCMRoleConfig{})).To(Succeed())
+	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+
+	// Exactly one pass: a second one would find the role already created and take the adoption
+	// branch instead of the create branch this test is about.
+	_, err := reconciler.Reconcile(h.testCtx, req)
+	h.g.Expect(err).To(HaveOccurred())
+	h.g.Expect(err.Error()).To(ContainSubstring("failed to tag OCM role"))
+
+	// The role exists in AWS, so the status must point at it even though the pass failed.
+	h.g.Eventually(func(g Gomega) {
+		updated := &expinfrav1.ROSAOCMRoleConfig{}
+		g.Expect(reconciler.Client.Get(h.testCtx, req.NamespacedName, updated)).To(Succeed())
+		g.Expect(updated.Status.RoleARN).To(Equal(roleARN), "a created role must be recorded so deletion can clean it up")
+		g.Expect(updated.Status.OrganizationID).To(Equal(h.orgID))
+	}).WithTimeout(30 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
+}
+
+// TestROSAOCMRoleConfigOwnedByAnotherRoleConfig verifies that when the OCM IAM role already
+// exists and carries a rosa-ocm-role-config tag naming a different ROSAOCMRoleConfig, the
+// reconciler leaves that tag alone but still reports the role in the status and becomes ready,
+// recording the clash on the OwnershipConflict condition.
+func TestROSAOCMRoleConfigOwnedByAnotherRoleConfig(t *testing.T) {
+	h := newTestHarness(t)
+
+	h.setupOCMCurrentAccount()
+	// The role another ROSAOCMRoleConfig owns is already linked to the organization, so this one
+	// has nothing to change in OCM either.
+	h.setupOCMLinkCheck(true)
+
+	roleName := fmt.Sprintf("test-OCM-Role-%s", h.externalID)
+	roleARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", h.accountID, roleName)
+
+	// No AddRoleTag, DeleteOCMRole or link expectation is registered: gomock fails the test if
+	// the reconciler tries to claim, delete or re-link a role another config owns.
+	mockAWSClient := aws.NewMockClient(h.mockCtrl)
+	mockAWSClient.EXPECT().CheckRoleExists(roleName).Return(true, roleARN, nil).AnyTimes()
+	mockAWSClient.EXPECT().GetRoleByName(roleName).Return(iamTypes.Role{
+		Arn: awsSdk.String(roleARN),
+		Tags: []iamTypes.Tag{{
+			Key:   awsSdk.String(caparosa.ROSAOCMRoleConfigTagKey),
+			Value: awsSdk.String("other-ocm-role-config"),
+		}},
+	}, nil).AnyTimes()
+	mockAWSClient.EXPECT().IsAdminRole(roleName).Return(false, nil).AnyTimes()
+	mockAWSClient.EXPECT().ListAttachedRolePolicies(roleName).Return(
+		[]string{fmt.Sprintf("arn:aws:iam::%s:policy/%s-Policy", h.accountID, roleName)},
+		nil,
+	).AnyTimes()
+	mockAWSClient.EXPECT().GetCreator().Return(&aws.Creator{
+		ARN:       fmt.Sprintf("arn:aws:iam::%s:user/test-user", h.accountID),
+		AccountID: h.accountID,
+		IsSTS:     false,
+		Partition: "aws",
+	}, nil).AnyTimes()
+
+	h.createOCMRoleConfig("test-ocm-role-owned", expinfrav1.ROSAOCMRoleProfileStandard)
+	reconciler := h.buildReconciler(mockAWSClient)
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: h.ocmRoleConfig.Name}}
+	h.g.Eventually(func(g Gomega) {
+		// A conflict does not fail the pass: the role exists, so it is reported and the
+		// ROSAOCMRoleConfig becomes ready.
+		_, err := reconciler.Reconcile(h.testCtx, req)
+		g.Expect(err).ToNot(HaveOccurred())
+
+		updatedRoleConfig := &expinfrav1.ROSAOCMRoleConfig{}
+		g.Expect(reconciler.Client.Get(h.testCtx, req.NamespacedName, updatedRoleConfig)).To(Succeed())
+
+		readyCondition := v1beta1conditions.Get(updatedRoleConfig, expinfrav1.ROSAOCMRoleConfigReadyCondition)
+		g.Expect(readyCondition).ToNot(BeNil())
+		g.Expect(readyCondition.Status).To(Equal(corev1.ConditionTrue))
+
+		conflictCondition := v1beta1conditions.Get(updatedRoleConfig, expinfrav1.ROSAOCMRoleConfigOwnershipConflictCondition)
+		g.Expect(conflictCondition).ToNot(BeNil())
+		g.Expect(conflictCondition.Status).To(Equal(corev1.ConditionTrue))
+		g.Expect(conflictCondition.Reason).To(Equal(expinfrav1.ROSAOCMRoleConfigOwnershipConflictReason))
+		g.Expect(conflictCondition.Message).To(ContainSubstring(caparosa.ROSAOCMRoleConfigOwnershipConflictMessage))
+		g.Expect(conflictCondition.Message).To(ContainSubstring(roleName))
+
+		// The owning ROSAOCMRoleConfig named by the tag must not be disclosed on the CR.
+		g.Expect(conflictCondition.Message).ToNot(ContainSubstring("other-ocm-role-config"))
+
+		// The role is reported even though it belongs to someone else.
+		g.Expect(updatedRoleConfig.Status.RoleARN).To(Equal(roleARN))
+		g.Expect(updatedRoleConfig.Status.OrganizationID).To(Equal(h.orgID))
+	}).WithTimeout(30 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
+}
+
+// TestROSAOCMRoleConfigOwnedByAnotherRoleConfigNotLinked covers the one conflict case that does
+// not become ready: the role belongs to another ROSAOCMRoleConfig and is not linked to the
+// organization. Completing it would mean running GetOrCreateOCMRole over a role this object does
+// not own — attaching policies, adding the admin tag — and then linking it, so the pass stops.
+func TestROSAOCMRoleConfigOwnedByAnotherRoleConfigNotLinked(t *testing.T) {
+	h := newTestHarness(t)
+
+	h.setupOCMCurrentAccount()
+	h.setupOCMLinkCheck(false)
+
+	// Neither the policies handler nor the link endpoint is registered, so the OCM server answers
+	// 500 for them: reaching GetOrCreateOCMRole or LinkOrgToRole would surface as a reconcile
+	// error rather than passing silently.
+
+	roleName := fmt.Sprintf("test-OCM-Role-%s", h.externalID)
+	roleARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", h.accountID, roleName)
+
+	mockAWSClient := aws.NewMockClient(h.mockCtrl)
+	mockAWSClient.EXPECT().CheckRoleExists(roleName).Return(true, roleARN, nil).AnyTimes()
+	mockAWSClient.EXPECT().GetRoleByName(roleName).Return(iamTypes.Role{
+		Arn: awsSdk.String(roleARN),
+		Tags: []iamTypes.Tag{{
+			Key:   awsSdk.String(caparosa.ROSAOCMRoleConfigTagKey),
+			Value: awsSdk.String("other-ocm-role-config"),
+		}},
+	}, nil).AnyTimes()
+	mockAWSClient.EXPECT().GetCreator().Return(&aws.Creator{
+		ARN:       fmt.Sprintf("arn:aws:iam::%s:user/test-user", h.accountID),
+		AccountID: h.accountID,
+		IsSTS:     false,
+		Partition: "aws",
+	}, nil).AnyTimes()
+
+	h.createOCMRoleConfig("test-ocm-role-owned-unlinked", expinfrav1.ROSAOCMRoleProfileStandard)
+	reconciler := h.buildReconciler(mockAWSClient)
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: h.ocmRoleConfig.Name}}
+	h.g.Eventually(func(g Gomega) {
+		_, err := reconciler.Reconcile(h.testCtx, req)
+		g.Expect(err).ToNot(HaveOccurred())
+
+		updatedRoleConfig := &expinfrav1.ROSAOCMRoleConfig{}
+		g.Expect(reconciler.Client.Get(h.testCtx, req.NamespacedName, updatedRoleConfig)).To(Succeed())
+
+		readyCondition := v1beta1conditions.Get(updatedRoleConfig, expinfrav1.ROSAOCMRoleConfigReadyCondition)
+		g.Expect(readyCondition).ToNot(BeNil())
+		g.Expect(readyCondition.Status).To(Equal(corev1.ConditionFalse))
+		g.Expect(readyCondition.Reason).To(Equal(expinfrav1.ROSAOCMRoleConfigOwnershipConflictReason))
+
+		conflictCondition := v1beta1conditions.Get(updatedRoleConfig, expinfrav1.ROSAOCMRoleConfigOwnershipConflictCondition)
+		g.Expect(conflictCondition).ToNot(BeNil())
+		g.Expect(conflictCondition.Status).To(Equal(corev1.ConditionTrue))
+
+		// The role is still recorded, so deletion knows about it.
+		g.Expect(updatedRoleConfig.Status.RoleARN).To(Equal(roleARN))
+	}).WithTimeout(30 * time.Second).WithPolling(500 * time.Millisecond).Should(Succeed())
+}
+
+// TestROSAOCMRoleConfigDeleteOwnedByAnotherRoleConfig verifies that deleting a ROSAOCMRoleConfig
+// whose IAM role is owned by a different ROSAOCMRoleConfig removes the CR without unlinking or
+// deleting the role.
+func TestROSAOCMRoleConfigDeleteOwnedByAnotherRoleConfig(t *testing.T) {
+	h := newTestHarness(t)
+
+	h.setupOCMCurrentAccount()
+	h.setupOCMLinkCheck(true)
+	unlinkCalled := false
+	h.setupOCMUnlinkDelete(&unlinkCalled)
+
+	roleName := fmt.Sprintf("test-OCM-Role-%s", h.externalID)
+	roleARN := fmt.Sprintf("arn:aws:iam::%s:role/%s", h.accountID, roleName)
+
+	// No DeleteOCMRole expectation is registered: gomock fails the test if the reconciler tries
+	// to delete a foreign role.
+	mockAWSClient := aws.NewMockClient(h.mockCtrl)
+	mockAWSClient.EXPECT().CheckRoleExists(roleName).Return(true, roleARN, nil).AnyTimes()
+	mockAWSClient.EXPECT().GetRoleByName(roleName).Return(iamTypes.Role{
+		Arn: awsSdk.String(roleARN),
+		Tags: []iamTypes.Tag{{
+			Key:   awsSdk.String(caparosa.ROSAOCMRoleConfigTagKey),
+			Value: awsSdk.String("other-ocm-role-config"),
+		}},
+	}, nil).AnyTimes()
+	mockAWSClient.EXPECT().GetCreator().Return(&aws.Creator{
+		ARN:       fmt.Sprintf("arn:aws:iam::%s:user/test-user", h.accountID),
+		AccountID: h.accountID,
+		IsSTS:     false,
+		Partition: "aws",
+	}, nil).AnyTimes()
+
+	h.createOCMRoleConfigWithFinalizer("test-ocm-role-del-owned", expinfrav1.ROSAOCMRoleProfileStandard)
+	h.setOCMRoleConfigStatus(roleARN, h.orgID)
+	reconciler := h.buildReconciler(mockAWSClient)
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: h.ocmRoleConfig.Name}}
+	h.g.Expect(reconciler.Client.Delete(h.testCtx, h.ocmRoleConfig)).To(Succeed())
+
+	// Wait for the deletion timestamp to reach the cache the reconciler reads from. Reconciling
+	// earlier would take the create path instead, which this test registers no mocks for.
+	h.g.Eventually(func(g Gomega) {
+		got := &expinfrav1.ROSAOCMRoleConfig{}
+		g.Expect(reconciler.Client.Get(h.testCtx, req.NamespacedName, got)).To(Succeed())
+		g.Expect(got.DeletionTimestamp).ToNot(BeNil())
+	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+
+	// The CR itself is removed even though no AWS resource was deleted.
+	h.g.Eventually(func(g Gomega) {
+		_, err := reconciler.Reconcile(h.testCtx, req)
+		g.Expect(err).ToNot(HaveOccurred())
+
+		deleted := &expinfrav1.ROSAOCMRoleConfig{}
+		if err := reconciler.Client.Get(h.testCtx, req.NamespacedName, deleted); err == nil {
+			g.Expect(deleted.Finalizers).To(BeEmpty(), "Finalizers should be removed even when the AWS role is left in place")
+		}
+	}).WithTimeout(30 * time.Second).Should(Succeed())
+
+	h.g.Expect(unlinkCalled).To(BeFalse(), "A role owned by another ROSAOCMRoleConfig must not be unlinked")
+}
+
 // TestROSAOCMRoleConfigDeleteDifferentRoleLinked tests deletion when a different role is linked.
 func TestROSAOCMRoleConfigDeleteDifferentRoleLinked(t *testing.T) {
 	h := newTestHarness(t)
@@ -955,6 +1271,7 @@ func TestROSAOCMRoleConfigDeleteDifferentRoleLinked(t *testing.T) {
 
 	// Setup AWS mocks
 	mockAWSClient := aws.NewMockClient(h.mockCtrl)
+	h.expectOwnershipTagging(mockAWSClient)
 	mockAWSClient.EXPECT().CheckRoleExists(fmt.Sprintf("test-OCM-Role-%s", h.externalID)).Return(
 		true,
 		fmt.Sprintf("arn:aws:iam::%s:role/test-OCM-Role-%s", h.accountID, h.externalID),
@@ -1010,6 +1327,7 @@ func TestROSAOCMRoleConfigDeleteWithRetainPolicy(t *testing.T) {
 
 	// Setup AWS mocks - allow normal reconcile calls before deletion
 	mockAWSClient := aws.NewMockClient(h.mockCtrl)
+	h.expectOwnershipTagging(mockAWSClient)
 	mockAWSClient.EXPECT().GetCreator().Return(&aws.Creator{
 		ARN:       fmt.Sprintf("arn:aws:iam::%s:user/test-user", h.accountID),
 		AccountID: h.accountID,
