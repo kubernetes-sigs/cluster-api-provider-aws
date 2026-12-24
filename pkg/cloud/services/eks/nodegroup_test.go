@@ -23,6 +23,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/eks"
 	ekstypes "github.com/aws/aws-sdk-go-v2/service/eks/types"
+	"github.com/go-logr/logr"
 	"github.com/golang/mock/gomock"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +35,7 @@ import (
 	expinfrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/exp/api/v1beta2"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/scope"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/services/eks/mock_eksiface"
+	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/logger"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 )
 
@@ -78,4 +80,26 @@ func TestReconcileNodegroupWaitFailureWithExternalAutoscaler(t *testing.T) {
 			g.Expect(*pool.Spec.Replicas).To(Equal(int32(2)))
 		})
 	}
+}
+
+func TestWaitForNodegroupActiveNotFoundAfterWait(t *testing.T) {
+	g := NewWithT(t)
+	sc := &scope.ManagedMachinePoolScope{
+		Logger:             *logger.NewLogger(logr.Discard()),
+		ControlPlane:       &ekscontrolplanev1.AWSManagedControlPlane{},
+		ManagedMachinePool: &expinfrav1.AWSManagedMachinePool{},
+	}
+	sc.ControlPlane.Spec.EKSClusterName = "test-cluster"
+	sc.ManagedMachinePool.Spec.EKSNodegroupName = "workers"
+
+	eksClient := mock_eksiface.NewMockEKSAPI(gomock.NewController(t))
+	gomock.InOrder(
+		eksClient.EXPECT().WaitUntilNodegroupActive(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil),
+		eksClient.EXPECT().DescribeNodegroup(gomock.Any(), gomock.Any()).Return(nil, &ekstypes.ResourceNotFoundException{}),
+	)
+	svc := &NodegroupService{scope: sc, EKSClient: eksClient}
+
+	ng, err := svc.waitForNodegroupActive(t.Context())
+	g.Expect(err).To(MatchError(`EKS nodegroup "workers" not found after wait`))
+	g.Expect(ng).To(BeNil())
 }

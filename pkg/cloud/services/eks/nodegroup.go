@@ -643,6 +643,9 @@ func (s *NodegroupService) waitForNodegroupActive(ctx context.Context) (*ekstype
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to describe EKS nodegroup")
 	}
+	if ng == nil {
+		return nil, errors.Errorf("EKS nodegroup %q not found after wait", eksNodegroupName)
+	}
 	if err := s.setStatus(ctx, ng); err != nil {
 		return nil, errors.Wrap(err, "failed to set status")
 	}
