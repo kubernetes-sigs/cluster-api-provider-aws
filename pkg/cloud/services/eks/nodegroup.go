@@ -538,6 +538,9 @@ func (s *NodegroupService) reconcileNodegroup(ctx context.Context) error {
 	switch ng.Status {
 	case ekstypes.NodegroupStatusCreating, ekstypes.NodegroupStatusUpdating:
 		ng, err = s.waitForNodegroupActive(ctx)
+		if err != nil {
+			return errors.Wrap(err, "failed to wait for nodegroup to be active")
+		}
 	default:
 		break
 	}
@@ -554,10 +557,6 @@ func (s *NodegroupService) reconcileNodegroup(ctx context.Context) error {
 				return err
 			}
 		}
-	}
-
-	if err != nil {
-		return errors.Wrap(err, "failed to wait for nodegroup to be active")
 	}
 
 	if err := s.reconcileNodegroupVersion(ctx, ng); err != nil {
