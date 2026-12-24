@@ -64,6 +64,19 @@ func NewAWSStaticPrincipalTypeProvider(identity *infrav1.AWSClusterStaticIdentit
 	}
 }
 
+// defaultAssumeRoleExpiryWindow refreshes assumed-role credentials well ahead of
+// expiration so downstream tokens (such as 15-minute EKS bearer tokens) are not
+// minted from credentials that expire before the token itself.
+const defaultAssumeRoleExpiryWindow = 20 * time.Minute
+
+func assumeRoleExpiryWindow(durationSeconds int32) time.Duration {
+	duration := time.Duration(durationSeconds) * time.Second
+	if duration <= 0 {
+		duration = stscreds.DefaultDuration
+	}
+	return min(defaultAssumeRoleExpiryWindow, duration/2)
+}
+
 // GetAssumeRoleCredentialsCache will return the CredentialsCache of a given AWSRolePrincipalTypeProvider.
 func GetAssumeRoleCredentialsCache(ctx context.Context, roleIdentityProvider *AWSRolePrincipalTypeProvider, optFns []func(*config.LoadOptions) error) (*aws.CredentialsCache, error) {
 	cfg, err := config.LoadDefaultConfig(ctx, optFns...)
@@ -90,7 +103,10 @@ func GetAssumeRoleCredentialsCache(ctx context.Context, roleIdentityProvider *AW
 		}
 	})
 
-	return aws.NewCredentialsCache(credsProvider), nil
+	expiryWindow := assumeRoleExpiryWindow(roleIdentityProvider.Principal.Spec.DurationSeconds)
+	return aws.NewCredentialsCache(credsProvider, func(o *aws.CredentialsCacheOptions) {
+		o.ExpiryWindow = expiryWindow
+	}), nil
 }
 
 // NewAWSRolePrincipalTypeProvider will create a new AWSRolePrincipalTypeProvider from an AWSClusterRoleIdentity.
@@ -182,11 +198,10 @@ func (p *AWSRolePrincipalTypeProvider) Retrieve(ctx context.Context) (aws.Creden
 	if p.credentials == nil {
 		optFns := []func(*config.LoadOptions) error{config.WithRegion(p.region)}
 		if p.sourceProvider != nil {
-			sourceCreds, err := p.sourceProvider.Retrieve(ctx)
-			if err != nil {
+			if _, err := p.sourceProvider.Retrieve(ctx); err != nil {
 				return aws.Credentials{}, err
 			}
-			optFns = append(optFns, config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(sourceCreds.AccessKeyID, sourceCreds.SecretAccessKey, sourceCreds.SessionToken)))
+			optFns = append(optFns, config.WithCredentialsProvider(p.sourceProvider))
 		}
 
 		creds, err := GetAssumeRoleCredentialsCache(ctx, p, optFns)
