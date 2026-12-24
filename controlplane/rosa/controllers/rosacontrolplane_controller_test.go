@@ -43,6 +43,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	restclient "k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -696,6 +697,225 @@ func TestRosaControlPlaneReconcileStatusVersion(t *testing.T) {
 	for _, obj := range objects {
 		cleanupObject(g, obj)
 	}
+}
+
+// newROSAControlPlaneWithOwnerCluster returns a ROSAControlPlane and its owner Cluster in namespace ns,
+// with Cluster.Spec.Paused set to paused. Reconcile returns at the paused gate before building the
+// scope, so no credentials secret or identity is needed.
+func newROSAControlPlaneWithOwnerCluster(name, ns string, paused bool) (*rosacontrolplanev1.ROSAControlPlane, *clusterv1.Cluster) {
+	rosaControlPlane := &rosacontrolplanev1.ROSAControlPlane{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: ns,
+			UID:       types.UID(name),
+		},
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "ROSAControlPlane",
+			APIVersion: rosacontrolplanev1.GroupVersion.String(),
+		},
+		Spec: rosacontrolplanev1.RosaControlPlaneSpec{
+			RosaClusterName:   name,
+			Subnets:           []string{"subnet-0ac99a6230b408813", "subnet-1ac99a6230b408811"},
+			AvailabilityZones: []string{"az-1", "az-2"},
+			Network: &rosacontrolplanev1.NetworkSpec{
+				MachineCIDR: "10.0.0.0/16",
+				PodCIDR:     "10.128.0.0/14",
+				ServiceCIDR: "172.30.0.0/16",
+			},
+			Region:       "us-east-1",
+			Version:      "4.15.20",
+			ChannelGroup: "stable",
+			RolesRef: rosacontrolplanev1.AWSRolesRef{
+				IngressARN:              "op-arn1",
+				ImageRegistryARN:        "op-arn2",
+				StorageARN:              "op-arn3",
+				NetworkARN:              "op-arn4",
+				KubeCloudControllerARN:  "op-arn5",
+				NodePoolManagementARN:   "op-arn6",
+				ControlPlaneOperatorARN: "op-arn7",
+				KMSProviderARN:          "op-arn8",
+			},
+			OIDCID:           "iodcid1",
+			InstallerRoleARN: "arn:aws:iam::123456789012:role/installer",
+			WorkerRoleARN:    "arn:aws:iam::123456789012:role/worker",
+			SupportRoleARN:   "arn:aws:iam::123456789012:role/support",
+			VersionGate:      "Acknowledge",
+		},
+	}
+
+	ownerCluster := &clusterv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "owner-" + name,
+			Namespace: ns,
+			UID:       types.UID("owner-" + name),
+		},
+		Spec: clusterv1.ClusterSpec{
+			Paused: ptr.To(paused),
+			ControlPlaneRef: clusterv1.ContractVersionedObjectReference{
+				Name:     rosaControlPlane.Name,
+				Kind:     "ROSAControlPlane",
+				APIGroup: rosacontrolplanev1.GroupVersion.Group,
+			},
+		},
+	}
+
+	rosaControlPlane.OwnerReferences = []metav1.OwnerReference{
+		{
+			Name:       ownerCluster.Name,
+			UID:        ownerCluster.UID,
+			Kind:       "Cluster",
+			APIVersion: clusterv1.GroupVersion.String(),
+		},
+	}
+
+	return rosaControlPlane, ownerCluster
+}
+
+func TestRosaControlPlaneReconcileRequeuesOnPausedConditionChange(t *testing.T) {
+	g := NewWithT(t)
+	ns, err := testEnv.CreateNamespace(ctx, "test-namespace-paused")
+	g.Expect(err).ToNot(HaveOccurred())
+
+	rosaControlPlane, ownerCluster := newROSAControlPlaneWithOwnerCluster("rosa-control-plane-paused-test", ns.Name, false)
+	createObject(g, ownerCluster, ns.Name)
+	createObject(g, rosaControlPlane, ns.Name)
+	defer cleanupObject(g, ownerCluster)
+	defer cleanupObject(g, rosaControlPlane)
+
+	// Wait until both objects are visible in testEnv cache
+	g.Eventually(func() error {
+		return testEnv.Get(ctx, client.ObjectKey{Name: rosaControlPlane.Name, Namespace: ns.Name}, rosaControlPlane)
+	}, time.Second*5).Should(Succeed())
+
+	g.Eventually(func() error {
+		return testEnv.Get(ctx, client.ObjectKey{Name: ownerCluster.Name, Namespace: ns.Name}, ownerCluster)
+	}, time.Second*5).Should(Succeed())
+
+	// Create sentinels to track if the factories are called
+	awsClientFactoryCalled := false
+	ocmClientFactoryCalled := false
+
+	r := ROSAControlPlaneReconciler{
+		WatchFilterValue: "",
+		Client:           testEnv,
+		awsClientFactory: func(scope *scope.ROSAControlPlaneScope) (rosaaws.Client, error) {
+			awsClientFactoryCalled = true
+			return nil, fmt.Errorf("sentinel error - should not be called during paused gate")
+		},
+		NewOCMClient: func(ctx context.Context, rosaScope *scope.ROSAControlPlaneScope) (rosa.OCMClient, error) {
+			ocmClientFactoryCalled = true
+			return nil, fmt.Errorf("sentinel error - should not be called during paused gate")
+		},
+	}
+
+	// Call Reconcile once
+	result, errReconcile := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+		Name:      rosaControlPlane.Name,
+		Namespace: ns.Name,
+	}})
+
+	// Assert: err == nil, result == ctrl.Result{RequeueAfter: rosa.ConditionRequeueInterval}, both sentinel flags are false
+	g.Expect(errReconcile).To(BeNil())
+	g.Expect(result).To(Equal(ctrl.Result{RequeueAfter: rosa.ConditionRequeueInterval}))
+	g.Expect(awsClientFactoryCalled).To(BeFalse())
+	g.Expect(ocmClientFactoryCalled).To(BeFalse())
+
+	// Assert (via Eventually): ROSAControlPlane has Paused condition set to False/NotPaused
+	g.Eventually(func() error {
+		updatedRCP := &rosacontrolplanev1.ROSAControlPlane{}
+		if err := testEnv.Get(ctx, client.ObjectKey{Name: rosaControlPlane.Name, Namespace: ns.Name}, updatedRCP); err != nil {
+			return err
+		}
+		pausedCond := v1beta1conditions.Get(updatedRCP, clusterv1beta1.PausedV1Beta2Condition)
+		if pausedCond == nil {
+			return fmt.Errorf("Paused condition not found")
+		}
+		if pausedCond.Status != corev1.ConditionFalse {
+			return fmt.Errorf("expected Paused condition status False, got %s", pausedCond.Status)
+		}
+		if pausedCond.Reason != clusterv1beta1.NotPausedV1Beta2Reason {
+			return fmt.Errorf("expected Paused condition reason %s, got %s", clusterv1beta1.NotPausedV1Beta2Reason, pausedCond.Reason)
+		}
+		return nil
+	}, time.Second*5).Should(Succeed())
+}
+
+func TestRosaControlPlaneReconcileReturnsEarlyWhenPaused(t *testing.T) {
+	g := NewWithT(t)
+	ns, err := testEnv.CreateNamespace(ctx, "test-namespace-paused-gate")
+	g.Expect(err).ToNot(HaveOccurred())
+
+	rosaControlPlane, ownerCluster := newROSAControlPlaneWithOwnerCluster("rosa-control-plane-paused-gate", ns.Name, true)
+	createObject(g, ownerCluster, ns.Name)
+	createObject(g, rosaControlPlane, ns.Name)
+	defer cleanupObject(g, ownerCluster)
+	defer cleanupObject(g, rosaControlPlane)
+
+	// Wait until both objects are visible in testEnv cache
+	g.Eventually(func() error {
+		return testEnv.Get(ctx, client.ObjectKey{Name: rosaControlPlane.Name, Namespace: ns.Name}, rosaControlPlane)
+	}, time.Second*5).Should(Succeed())
+
+	g.Eventually(func() error {
+		return testEnv.Get(ctx, client.ObjectKey{Name: ownerCluster.Name, Namespace: ns.Name}, ownerCluster)
+	}, time.Second*5).Should(Succeed())
+
+	// Create sentinels to track if the factories are called
+	awsClientFactoryCalled := false
+	ocmClientFactoryCalled := false
+
+	r := ROSAControlPlaneReconciler{
+		WatchFilterValue: "",
+		Client:           testEnv,
+		awsClientFactory: func(scope *scope.ROSAControlPlaneScope) (rosaaws.Client, error) {
+			awsClientFactoryCalled = true
+			return nil, fmt.Errorf("sentinel error - should not be called during paused gate")
+		},
+		NewOCMClient: func(ctx context.Context, rosaScope *scope.ROSAControlPlaneScope) (rosa.OCMClient, error) {
+			ocmClientFactoryCalled = true
+			return nil, fmt.Errorf("sentinel error - should not be called during paused gate")
+		},
+	}
+
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rosaControlPlane)}
+
+	// Call Reconcile once
+	result, errReconcile := r.Reconcile(ctx, req)
+
+	// Assert: err == nil, result == ctrl.Result{}, both sentinel flags are false
+	g.Expect(errReconcile).To(BeNil())
+	g.Expect(result).To(Equal(ctrl.Result{}))
+	g.Expect(awsClientFactoryCalled).To(BeFalse())
+	g.Expect(ocmClientFactoryCalled).To(BeFalse())
+
+	// Assert (via Eventually): ROSAControlPlane has Paused condition set to True/PausedV1Beta2Reason
+	g.Eventually(func() error {
+		updatedRCP := &rosacontrolplanev1.ROSAControlPlane{}
+		if err := testEnv.Get(ctx, client.ObjectKey{Name: rosaControlPlane.Name, Namespace: ns.Name}, updatedRCP); err != nil {
+			return err
+		}
+		pausedCond := v1beta1conditions.Get(updatedRCP, clusterv1beta1.PausedV1Beta2Condition)
+		if pausedCond == nil {
+			return fmt.Errorf("Paused condition not found")
+		}
+		if pausedCond.Status != corev1.ConditionTrue {
+			return fmt.Errorf("expected Paused condition status True, got %s", pausedCond.Status)
+		}
+		if pausedCond.Reason != clusterv1beta1.PausedV1Beta2Reason {
+			return fmt.Errorf("expected Paused condition reason %s, got %s", clusterv1beta1.PausedV1Beta2Reason, pausedCond.Reason)
+		}
+		return nil
+	}, time.Second*5).Should(Succeed())
+
+	// Call Reconcile again with the Paused condition already cached and unchanged. Without the
+	// isPaused check, this call would go past the gate and build the scope and clients.
+	result, errReconcile = r.Reconcile(ctx, req)
+
+	// Assert: same as the first call
+	g.Expect(errReconcile).To(BeNil())
+	g.Expect(result).To(Equal(ctrl.Result{}))
+	g.Expect(awsClientFactoryCalled).To(BeFalse())
+	g.Expect(ocmClientFactoryCalled).To(BeFalse())
 }
 
 func TestBuildLogForwarders(t *testing.T) {

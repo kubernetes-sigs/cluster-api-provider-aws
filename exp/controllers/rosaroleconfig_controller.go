@@ -217,7 +217,7 @@ func (r *ROSARoleConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			Severity: clusterv1beta1.ConditionSeverityInfo,
 			Message:  "RosaRoleConfig not ready",
 		})
-	return ctrl.Result{RequeueAfter: defaultRequeueInterval}, nil
+	return ctrl.Result{RequeueAfter: rosa.DefaultRequeueInterval}, nil
 }
 
 func (r *ROSARoleConfigReconciler) reconcileDelete(scope *scope.RosaRoleConfigScope, rt *rosacli.Runtime) error {
