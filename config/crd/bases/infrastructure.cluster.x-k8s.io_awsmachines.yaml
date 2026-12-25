@@ -825,6 +825,14 @@ spec:
                     - message: allowed values are 'none' and 'amazon-pool'
                       rule: self in ['none','amazon-pool']
                 type: object
+              enclaveOptions:
+                description: EnclaveOptions defines the options for Nitro Enclave
+                  support on the instance.
+                properties:
+                  enabled:
+                    description: Enabled enables the instance for AWS Nitro Enclaves.
+                    type: boolean
+                type: object
               hostAffinity:
                 default: default
                 description: |-
@@ -1303,6 +1311,11 @@ spec:
               rule: '!(has(self.ami) && has(self.ami.filters) && size(self.ami.filters)
                 > 0) || (!has(self.imageLookupFormat) && !has(self.imageLookupOrg)
                 && !has(self.imageLookupBaseOS))'
+            - message: enclaveOptions.enabled cannot be true when cpuOptions.confidentialCompute
+                is AMDEncryptedVirtualizationNestedPaging
+              rule: '!(has(self.enclaveOptions) && has(self.enclaveOptions.enabled)
+                && self.enclaveOptions.enabled) || !has(self.cpuOptions) || !has(self.cpuOptions.confidentialCompute)
+                || self.cpuOptions.confidentialCompute != ''AMDEncryptedVirtualizationNestedPaging'''
           status:
             description: AWSMachineStatus defines the observed state of AWSMachine.
             properties:

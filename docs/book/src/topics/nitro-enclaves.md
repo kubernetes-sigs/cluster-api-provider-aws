@@ -2,7 +2,7 @@
 
 [AWS Nitro Enclaves](https://aws.amazon.com/ec2/nitro/nitro-enclaves/) are isolated compute environments built on the Nitro hypervisor. They allow you to process highly sensitive data by providing a strongly isolated, highly constrained environment with no persistent storage, no interactive access, and no external networking.
 
-Nitro Enclaves are enabled per-instance via the `enclaveOptions` field on the launch template.
+Nitro Enclaves are enabled per-instance via the `enclaveOptions` field, either on the launch template of an `AWSMachinePool` or `AWSManagedMachinePool`, or on an `AWSMachine` or `AWSMachineTemplate`.
 
 ## Prerequisites
 
@@ -64,6 +64,28 @@ spec:
 
 Adjust `cpu_count` and `memory_mib` to match the resources you intend to allocate to enclaves on each node. These values must be consistent with the hugepage size requested in pod specs (see Step 5 below).
 
+### MachineDeployments
+
+Worker nodes managed by a `MachineDeployment` enable enclaves on the `AWSMachineTemplate`. The bootstrap template carries the same allocator commands as the `NodeadmConfig` above.
+
+```yaml
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: AWSMachineTemplate
+metadata:
+  name: my-enclave-workers
+spec:
+  template:
+    spec:
+      instanceType: m5.xlarge
+      iamInstanceProfile: nodes.cluster-api-provider-aws.sigs.k8s.io
+      ami:
+        eksLookupType: AmazonLinux2023
+      enclaveOptions:
+        enabled: true
+```
+
+`AWSMachineTemplate` is immutable, so enabling enclaves on an existing `MachineDeployment` means creating a new template and pointing `spec.template.spec.infrastructureRef` at it, which rolls the Machines.
+
 ## Using with EKS
 
 CAPA handles the launch template and node provisioning. The remaining steps to run enclave workloads must be completed after the cluster is ready.
@@ -97,6 +119,9 @@ Pods also require a `HugePages-2Mi` volume mounted at `/dev/hugepages`.
 
 - **Existing launch templates:** Enabling Nitro Enclaves on an existing launch template triggers a new launch template version and a rolling update of the node group.
 - **Hibernation:** Nitro Enclaves cannot be used with hibernation.
+- **AMD SEV-SNP:** Nitro Enclaves cannot be used on instances with AMD SEV-SNP enabled. An `AWSMachine` or `AWSMachineTemplate` that sets both `enclaveOptions.enabled: true` and `cpuOptions.confidentialCompute: AMDEncryptedVirtualizationNestedPaging` is rejected.
 - **Local Zones and Wavelength Zones are not supported.** AWS does not support Nitro Enclaves in Local Zones or Wavelength Zones. If `enclaveOptions.enabled: true` is set and the `AWSManagedMachinePool` specifies a subnet ID or availability zone that resolves to an edge zone, the controller will block reconciliation and set the `LaunchTemplateReady` condition to `False` with reason `NitroEnclaveEdgeZoneUnsupported`.
 
-To resolve this, either remove the edge-zone subnet or availability zone from the pool spec, or disable `enclaveOptions`.
+  For an `AWSMachine`, instance creation fails with the same message when the selected subnet is an edge-zone subnet of the cluster.
+
+To resolve this, either remove the edge-zone subnet or availability zone from the pool or machine spec, or disable `enclaveOptions`.
