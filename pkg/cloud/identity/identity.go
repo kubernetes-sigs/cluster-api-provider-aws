@@ -69,12 +69,17 @@ func NewAWSStaticPrincipalTypeProvider(identity *infrav1.AWSClusterStaticIdentit
 // minted from credentials that expire before the token itself.
 const defaultAssumeRoleExpiryWindow = 20 * time.Minute
 
-func assumeRoleExpiryWindow(durationSeconds int32) time.Duration {
+// A 15-minute EKS token must be signed by credentials that outlive the token.
+// A 30-minute session with a 20-minute cache window leaves at least 20 minutes
+// on the underlying STS credentials whenever the cache supplies them.
+const minimumAssumeRoleDuration = 30 * time.Minute
+
+func assumeRoleDuration(durationSeconds int32) time.Duration {
 	duration := time.Duration(durationSeconds) * time.Second
-	if duration <= 0 {
-		duration = stscreds.DefaultDuration
+	if duration < minimumAssumeRoleDuration {
+		return minimumAssumeRoleDuration
 	}
-	return min(defaultAssumeRoleExpiryWindow, duration/2)
+	return duration
 }
 
 // GetAssumeRoleCredentialsCache will return the CredentialsCache of a given AWSRolePrincipalTypeProvider.
@@ -96,16 +101,15 @@ func GetAssumeRoleCredentialsCache(ctx context.Context, roleIdentityProvider *AW
 		if roleIdentityProvider.Principal.Spec.InlinePolicy != "" {
 			o.Policy = aws.String(roleIdentityProvider.Principal.Spec.InlinePolicy)
 		}
-		o.Duration = time.Duration(roleIdentityProvider.Principal.Spec.DurationSeconds) * time.Second
+		o.Duration = assumeRoleDuration(roleIdentityProvider.Principal.Spec.DurationSeconds)
 		// For testing
 		if roleIdentityProvider.stsClient != nil {
 			o.Client = roleIdentityProvider.stsClient
 		}
 	})
 
-	expiryWindow := assumeRoleExpiryWindow(roleIdentityProvider.Principal.Spec.DurationSeconds)
 	return aws.NewCredentialsCache(credsProvider, func(o *aws.CredentialsCacheOptions) {
-		o.ExpiryWindow = expiryWindow
+		o.ExpiryWindow = defaultAssumeRoleExpiryWindow
 	}), nil
 }
 
@@ -198,10 +202,11 @@ func (p *AWSRolePrincipalTypeProvider) Retrieve(ctx context.Context) (aws.Creden
 	if p.credentials == nil {
 		optFns := []func(*config.LoadOptions) error{config.WithRegion(p.region)}
 		if p.sourceProvider != nil {
-			if _, err := p.sourceProvider.Retrieve(ctx); err != nil {
+			sourceCreds, err := p.sourceProvider.Retrieve(ctx)
+			if err != nil {
 				return aws.Credentials{}, err
 			}
-			optFns = append(optFns, config.WithCredentialsProvider(p.sourceProvider))
+			optFns = append(optFns, config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(sourceCreds.AccessKeyID, sourceCreds.SecretAccessKey, sourceCreds.SessionToken)))
 		}
 
 		creds, err := GetAssumeRoleCredentialsCache(ctx, p, optFns)
