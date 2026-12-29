@@ -23,10 +23,12 @@ import (
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/api/v1beta2"
 	expinfrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/exp/api/v1beta2"
 	utildefaulting "sigs.k8s.io/cluster-api-provider-aws/v2/util/defaulting"
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 )
 
 func TestAWSManagedMachinePoolTemplateDefault(t *testing.T) {
@@ -38,7 +40,7 @@ func TestAWSManagedMachinePoolTemplateDefault(t *testing.T) {
 			Namespace: "default",
 		},
 	}
-	t.Run("for AWSManagedMachinePoolTemplate", utildefaulting.DefaultValidateTest(context.Background(), template, &AWSManagedMachinePoolTemplate{}))
+	t.Run("for AWSManagedMachinePoolTemplate", utildefaulting.DefaultValidateTest(admission.NewContextWithRequest(context.Background(), admission.Request{}), template, &AWSManagedMachinePoolTemplate{}))
 
 	err := (&AWSManagedMachinePoolTemplate{}).Default(context.Background(), template)
 	g.Expect(err).NotTo(HaveOccurred())
@@ -658,7 +660,7 @@ func TestAWSManagedMachinePoolTemplateValidateUpdate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			warn, err := (&AWSManagedMachinePoolTemplate{}).ValidateUpdate(context.Background(), tt.old, tt.new)
+			warn, err := (&AWSManagedMachinePoolTemplate{}).ValidateUpdate(admission.NewContextWithRequest(context.Background(), admission.Request{}), tt.old, tt.new)
 			if tt.wantErr {
 				g.Expect(err).To(HaveOccurred())
 			} else {
@@ -690,4 +692,54 @@ func TestAWSManagedMachinePoolTemplateValidateCreateFieldPaths(t *testing.T) {
 	g.Expect(err).To(HaveOccurred())
 	g.Expect(err.Error()).To(ContainSubstring("spec.template.spec.additionalTags"))
 	g.Expect(err.Error()).To(ContainSubstring("spec.template.spec.lifecycleHooks[0].name"))
+}
+
+func TestAWSManagedMachinePoolTemplateValidateUpdateDryRun(t *testing.T) {
+	newTemplate := func(instanceType string, annotations map[string]string) *expinfrav1.AWSManagedMachinePoolTemplate {
+		return &expinfrav1.AWSManagedMachinePoolTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "default", Annotations: annotations},
+			Spec: expinfrav1.AWSManagedMachinePoolTemplateSpec{
+				Template: expinfrav1.AWSManagedMachinePoolTemplateResource{
+					Spec: expinfrav1.AWSManagedMachinePoolSpec{InstanceType: ptr.To(instanceType)},
+				},
+			},
+		}
+	}
+	dryRunAnnotation := map[string]string{clusterv1.TopologyDryRunAnnotation: ""}
+
+	tests := []struct {
+		name        string
+		dryRun      bool
+		annotations map[string]string
+		wantErr     bool
+	}{
+		{name: "topology dry-run skips immutability checks", dryRun: true, annotations: dryRunAnnotation, wantErr: false},
+		{name: "dry-run without topology annotation enforces immutability", dryRun: true, wantErr: true},
+		{name: "annotation without dry-run enforces immutability", annotations: dryRunAnnotation, wantErr: true},
+		{name: "regular update enforces immutability", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			req := admission.Request{}
+			req.DryRun = ptr.To(tt.dryRun)
+			ctx := admission.NewContextWithRequest(context.Background(), req)
+
+			_, err := (&AWSManagedMachinePoolTemplate{}).ValidateUpdate(ctx,
+				newTemplate("t3.medium", nil), newTemplate("t3.large", tt.annotations))
+			if tt.wantErr {
+				g.Expect(err).To(HaveOccurred())
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+		})
+	}
+}
+
+func TestAWSManagedMachinePoolTemplateValidateUpdateRequiresAdmissionRequest(t *testing.T) {
+	g := NewWithT(t)
+	tmpl := &expinfrav1.AWSManagedMachinePoolTemplate{}
+	_, err := (&AWSManagedMachinePoolTemplate{}).ValidateUpdate(context.Background(), tmpl, tmpl)
+	g.Expect(err).To(HaveOccurred())
 }

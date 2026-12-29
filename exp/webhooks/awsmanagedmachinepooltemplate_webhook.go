@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	expinfrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/exp/api/v1beta2"
+	"sigs.k8s.io/cluster-api/util/topology"
 )
 
 var mmpTemplateLog = ctrl.Log.WithName("awsmanagedmachinepooltemplate-resource")
@@ -89,7 +90,7 @@ func (w *AWSManagedMachinePoolTemplate) ValidateCreate(_ context.Context, obj ru
 }
 
 // ValidateUpdate will do any extra validation when updating a AWSManagedMachinePoolTemplate.
-func (w *AWSManagedMachinePoolTemplate) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
+func (w *AWSManagedMachinePoolTemplate) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
 	oldTemplate, ok := oldObj.(*expinfrav1.AWSManagedMachinePoolTemplate)
 	if !ok {
 		return nil, fmt.Errorf("expected an AWSManagedMachinePoolTemplate object but got %T", oldObj)
@@ -98,6 +99,11 @@ func (w *AWSManagedMachinePoolTemplate) ValidateUpdate(_ context.Context, oldObj
 	newTemplate, ok := newObj.(*expinfrav1.AWSManagedMachinePoolTemplate)
 	if !ok {
 		return nil, fmt.Errorf("expected an AWSManagedMachinePoolTemplate object but got %T", newObj)
+	}
+
+	req, err := admission.RequestFromContext(ctx)
+	if err != nil {
+		return nil, apierrors.NewBadRequest(fmt.Sprintf("expected an admission.Request inside context: %v", err))
 	}
 
 	mmpTemplateLog.Info("Validating AWSManagedMachinePoolTemplate update", "name", newTemplate.Name)
@@ -111,7 +117,12 @@ func (w *AWSManagedMachinePoolTemplate) ValidateUpdate(_ context.Context, oldObj
 		allErrs = append(allErrs, field.Forbidden(specPath.Child("providerIDList"), "cannot be set in templates"))
 	}
 
-	allErrs = append(allErrs, validateManagedMachinePoolSpecImmutable(&oldTemplate.Spec.Template.Spec, &spec, specPath)...)
+	// Topology dry-run requests from the ClusterClass controller must be allowed to
+	// change immutable fields so it can compute rollout diffs; see
+	// https://cluster-api.sigs.k8s.io/developer/providers/contracts/clusterclass
+	if !topology.IsDryRunRequest(req, newTemplate) {
+		allErrs = append(allErrs, validateManagedMachinePoolSpecImmutable(&oldTemplate.Spec.Template.Spec, &spec, specPath)...)
+	}
 	allErrs = append(allErrs, validateManagedMachinePoolScaling(spec.Scaling, specPath.Child("scaling"))...)
 	allErrs = append(allErrs, validateManagedMachinePoolUpdateConfig(spec.UpdateConfig, specPath.Child("updateConfig"))...)
 	allErrs = append(allErrs, validateManagedMachinePoolLaunchTemplate(spec.AWSLaunchTemplate, spec.InstanceType, spec.DiskSize, specPath)...)
