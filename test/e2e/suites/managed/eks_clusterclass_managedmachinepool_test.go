@@ -63,6 +63,10 @@ var _ = ginkgo.Describe("[managed] [general] EKS clusterclass managed machine po
 	})
 
 	ginkgo.AfterEach(func() {
+		// AfterEach also runs when BeforeEach skips or fails before creating the namespace.
+		if namespace == nil {
+			return
+		}
 		shared.DumpSpecResourcesAndCleanup(ctx, specName, namespace, e2eCtx)
 	})
 
@@ -85,5 +89,8 @@ var _ = ginkgo.Describe("[managed] [general] EKS clusterclass managed machine po
 			WaitForControlPlaneIntervals: e2eCtx.E2EConfig.GetIntervals(specName, "wait-control-plane"),
 			WaitForMachinePools:          e2eCtx.E2EConfig.GetIntervals(specName, "wait-worker-nodes"),
 		}, result)
+
+		// The wait above succeeds if no machine pools are found, so check one was created.
+		Expect(result.MachinePools).To(HaveLen(1))
 	})
 })
