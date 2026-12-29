@@ -139,36 +139,36 @@ func validateLifecycleHooks(hooks []expinfrav1.AWSLifecycleHook) field.ErrorList
 func validateManagedMachinePoolSpecImmutable(oldSpec, newSpec *expinfrav1.AWSManagedMachinePoolSpec, path *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
 
-	appendErrorIfMutated := func(oldVal, newVal interface{}, name string) {
+	appendErrorIfMutated := func(oldVal, newVal interface{}, fldPath *field.Path) {
 		if !cmp.Equal(oldVal, newVal) {
 			allErrs = append(
 				allErrs,
-				field.Invalid(path.Child(name), newVal, "field is immutable"),
+				field.Invalid(fldPath, newVal, "field is immutable"),
 			)
 		}
 	}
 
-	appendErrorIfSetAndMutated := func(oldVal, newVal interface{}, name string) {
+	appendErrorIfSetAndMutated := func(oldVal, newVal interface{}, fldPath *field.Path) {
 		if !reflect.ValueOf(oldVal).IsZero() && !cmp.Equal(oldVal, newVal) {
 			allErrs = append(
 				allErrs,
-				field.Invalid(path.Child(name), newVal, "field is immutable"),
+				field.Invalid(fldPath, newVal, "field is immutable"),
 			)
 		}
 	}
 
 	if oldSpec.EKSNodegroupName != "" {
-		appendErrorIfMutated(oldSpec.EKSNodegroupName, newSpec.EKSNodegroupName, "eksNodegroupName")
+		appendErrorIfMutated(oldSpec.EKSNodegroupName, newSpec.EKSNodegroupName, path.Child("eksNodegroupName"))
 	}
-	appendErrorIfMutated(oldSpec.SubnetIDs, newSpec.SubnetIDs, "subnetIDs")
-	appendErrorIfSetAndMutated(oldSpec.RoleName, newSpec.RoleName, "roleName")
-	appendErrorIfMutated(oldSpec.DiskSize, newSpec.DiskSize, "diskSize")
-	appendErrorIfMutated(oldSpec.InstanceType, newSpec.InstanceType, "instanceType")
-	appendErrorIfMutated(oldSpec.AMIType, newSpec.AMIType, "amiType")
-	appendErrorIfMutated(oldSpec.RemoteAccess, newSpec.RemoteAccess, "remoteAccess")
-	appendErrorIfSetAndMutated(oldSpec.CapacityType, newSpec.CapacityType, "capacityType")
-	appendErrorIfMutated(oldSpec.AvailabilityZones, newSpec.AvailabilityZones, "availabilityZones")
-	appendErrorIfMutated(oldSpec.AvailabilityZoneSubnetType, newSpec.AvailabilityZoneSubnetType, "availabilityZoneSubnetType")
+	appendErrorIfMutated(oldSpec.SubnetIDs, newSpec.SubnetIDs, path.Child("subnetIDs"))
+	appendErrorIfSetAndMutated(oldSpec.RoleName, newSpec.RoleName, path.Child("roleName"))
+	appendErrorIfMutated(oldSpec.DiskSize, newSpec.DiskSize, path.Child("diskSize"))
+	appendErrorIfMutated(oldSpec.InstanceType, newSpec.InstanceType, path.Child("instanceType"))
+	appendErrorIfMutated(oldSpec.AMIType, newSpec.AMIType, path.Child("amiType"))
+	appendErrorIfMutated(oldSpec.RemoteAccess, newSpec.RemoteAccess, path.Child("remoteAccess"))
+	appendErrorIfSetAndMutated(oldSpec.CapacityType, newSpec.CapacityType, path.Child("capacityType"))
+	appendErrorIfMutated(oldSpec.AvailabilityZones, newSpec.AvailabilityZones, path.Child("availabilityZones"))
+	appendErrorIfMutated(oldSpec.AvailabilityZoneSubnetType, newSpec.AvailabilityZoneSubnetType, path.Child("availabilityZoneSubnetType"))
 
 	if (oldSpec.AWSLaunchTemplate != nil && newSpec.AWSLaunchTemplate == nil) ||
 		(oldSpec.AWSLaunchTemplate == nil && newSpec.AWSLaunchTemplate != nil) {
@@ -178,7 +178,7 @@ func validateManagedMachinePoolSpecImmutable(oldSpec, newSpec *expinfrav1.AWSMan
 		)
 	}
 	if oldSpec.AWSLaunchTemplate != nil && newSpec.AWSLaunchTemplate != nil {
-		appendErrorIfMutated(oldSpec.AWSLaunchTemplate.Name, newSpec.AWSLaunchTemplate.Name, "awsLaunchTemplate.name")
+		appendErrorIfMutated(oldSpec.AWSLaunchTemplate.Name, newSpec.AWSLaunchTemplate.Name, path.Child("awsLaunchTemplate", "name"))
 	}
 
 	return allErrs

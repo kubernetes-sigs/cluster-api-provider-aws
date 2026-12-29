@@ -588,3 +588,19 @@ func TestValidateMachinePoolIgnition(t *testing.T) {
 	spec = &expinfrav1.AWSMachinePoolSpec{}
 	g.Expect(validateMachinePoolIgnition(spec, path)).To(BeEmpty())
 }
+
+func TestValidateManagedMachinePoolSpecImmutableLaunchTemplateNamePath(t *testing.T) {
+	g := NewWithT(t)
+	path := field.NewPath("spec", "template", "spec")
+
+	oldSpec := &expinfrav1.AWSManagedMachinePoolSpec{
+		AWSLaunchTemplate: &expinfrav1.AWSLaunchTemplate{Name: "old-template"},
+	}
+	newSpec := &expinfrav1.AWSManagedMachinePoolSpec{
+		AWSLaunchTemplate: &expinfrav1.AWSLaunchTemplate{Name: "new-template"},
+	}
+
+	errs := validateManagedMachinePoolSpecImmutable(oldSpec, newSpec, path)
+	g.Expect(errs).To(HaveLen(1))
+	g.Expect(errs[0].Field).To(Equal("spec.template.spec.awsLaunchTemplate.name"))
+}
