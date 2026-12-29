@@ -71,8 +71,6 @@ func TestAWSManagedMachinePoolTemplateDefault_EKSNodegroupNameNotGenerated(t *te
 }
 
 func TestAWSManagedMachinePoolTemplateValidateCreate(t *testing.T) {
-	g := NewWithT(t)
-
 	tests := []struct {
 		name     string
 		template *expinfrav1.AWSManagedMachinePoolTemplate
@@ -111,7 +109,8 @@ func TestAWSManagedMachinePoolTemplateValidateCreate(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(_ *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
 			webhook := &AWSManagedMachinePoolTemplate{}
 			warn, err := webhook.ValidateCreate(context.Background(), tt.template)
 
@@ -742,4 +741,29 @@ func TestAWSManagedMachinePoolTemplateValidateUpdateRequiresAdmissionRequest(t *
 	tmpl := &expinfrav1.AWSManagedMachinePoolTemplate{}
 	_, err := (&AWSManagedMachinePoolTemplate{}).ValidateUpdate(context.Background(), tmpl, tmpl)
 	g.Expect(err).To(HaveOccurred())
+}
+
+func TestAWSManagedMachinePoolTemplateValidateUpdateDryRunRemoteAccess(t *testing.T) {
+	g := NewWithT(t)
+
+	oldTemplate := &expinfrav1.AWSManagedMachinePoolTemplate{}
+	newTemplate := &expinfrav1.AWSManagedMachinePoolTemplate{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{clusterv1.TopologyDryRunAnnotation: ""}},
+		Spec: expinfrav1.AWSManagedMachinePoolTemplateSpec{
+			Template: expinfrav1.AWSManagedMachinePoolTemplateResource{
+				Spec: expinfrav1.AWSManagedMachinePoolSpec{
+					RemoteAccess: &expinfrav1.ManagedRemoteAccess{
+						Public:               true,
+						SourceSecurityGroups: []string{"sg-1"},
+					},
+				},
+			},
+		},
+	}
+	req := admission.Request{}
+	req.DryRun = ptr.To(true)
+	ctx := admission.NewContextWithRequest(context.Background(), req)
+
+	_, err := (&AWSManagedMachinePoolTemplate{}).ValidateUpdate(ctx, oldTemplate, newTemplate)
+	g.Expect(err).To(MatchError(ContainSubstring("spec.template.spec.remoteAccess.sourceSecurityGroups")))
 }

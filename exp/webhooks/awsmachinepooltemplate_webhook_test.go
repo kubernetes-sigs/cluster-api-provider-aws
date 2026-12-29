@@ -48,8 +48,6 @@ func TestAWSMachinePoolTemplateDefault(t *testing.T) {
 }
 
 func TestAWSMachinePoolTemplateValidateCreate(t *testing.T) {
-	g := NewWithT(t)
-
 	tests := []struct {
 		name     string
 		template *expinfrav1.AWSMachinePoolTemplate
@@ -130,7 +128,8 @@ func TestAWSMachinePoolTemplateValidateCreate(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(_ *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
 			webhook := &AWSMachinePoolTemplate{}
 			warn, err := webhook.ValidateCreate(context.Background(), tt.template)
 
@@ -145,8 +144,6 @@ func TestAWSMachinePoolTemplateValidateCreate(t *testing.T) {
 }
 
 func TestAWSMachinePoolTemplateValidateUpdate(t *testing.T) {
-	g := NewWithT(t)
-
 	tests := []struct {
 		name    string
 		old     *expinfrav1.AWSMachinePoolTemplate
@@ -235,7 +232,8 @@ func TestAWSMachinePoolTemplateValidateUpdate(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(_ *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
 			webhook := &AWSMachinePoolTemplate{}
 			warn, err := webhook.ValidateUpdate(context.Background(), tt.old, tt.new)
 

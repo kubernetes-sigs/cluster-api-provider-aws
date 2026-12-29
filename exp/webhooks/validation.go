@@ -96,14 +96,14 @@ func validateManagedMachinePoolLaunchTemplate(lt *expinfrav1.AWSLaunchTemplate, 
 	}
 
 	if instanceType != nil {
-		allErrs = append(allErrs, field.Invalid(path.Child("InstanceType"), instanceType, "InstanceType cannot be specified when LaunchTemplate is specified"))
+		allErrs = append(allErrs, field.Invalid(path.Child("instanceType"), instanceType, "InstanceType cannot be specified when LaunchTemplate is specified"))
 	}
 	if diskSize != nil {
-		allErrs = append(allErrs, field.Invalid(path.Child("DiskSize"), diskSize, "DiskSize cannot be specified when LaunchTemplate is specified"))
+		allErrs = append(allErrs, field.Invalid(path.Child("diskSize"), diskSize, "DiskSize cannot be specified when LaunchTemplate is specified"))
 	}
 
 	if lt.IamInstanceProfile != "" {
-		allErrs = append(allErrs, field.Invalid(path.Child("AWSLaunchTemplate", "IamInstanceProfile"), lt.IamInstanceProfile, "IAM instance profile in launch template is prohibited in EKS managed node group"))
+		allErrs = append(allErrs, field.Invalid(path.Child("awsLaunchTemplate", "iamInstanceProfile"), lt.IamInstanceProfile, "IAM instance profile in launch template is prohibited in EKS managed node group"))
 	}
 
 	return allErrs

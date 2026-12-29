@@ -435,7 +435,6 @@ func TestValidateMachinePoolDefaultCoolDown(t *testing.T) {
 }
 
 func TestValidateMachinePoolRootVolume(t *testing.T) {
-	g := NewWithT(t)
 	path := field.NewPath("spec")
 
 	tests := []struct {
@@ -450,7 +449,8 @@ func TestValidateMachinePoolRootVolume(t *testing.T) {
 		{name: "gp3 throughput out of range is rejected", volume: &infrav1.Volume{Type: infrav1.VolumeTypeGP3, Throughput: aws.Int64(2001)}, wantErr: true},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(_ *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
 			spec := &expinfrav1.AWSMachinePoolSpec{
 				AWSLaunchTemplate: expinfrav1.AWSLaunchTemplate{RootVolume: tt.volume},
 			}
@@ -618,4 +618,16 @@ func TestValidateLifecycleHooksPath(t *testing.T) {
 	g.Expect(errs).To(HaveLen(2))
 	g.Expect(errs[0].Field).To(Equal("spec.template.spec.lifecycleHooks[1].name"))
 	g.Expect(errs[1].Field).To(Equal("spec.template.spec.lifecycleHooks[1].notificationTargetARN"))
+}
+
+func TestValidateManagedMachinePoolLaunchTemplatePaths(t *testing.T) {
+	g := NewWithT(t)
+	path := field.NewPath("spec", "template", "spec")
+
+	lt := &expinfrav1.AWSLaunchTemplate{IamInstanceProfile: "profile"}
+	errs := validateManagedMachinePoolLaunchTemplate(lt, ptr.To("t3.medium"), ptr.To[int32](20), path)
+	g.Expect(errs).To(HaveLen(3))
+	g.Expect(errs[0].Field).To(Equal("spec.template.spec.instanceType"))
+	g.Expect(errs[1].Field).To(Equal("spec.template.spec.diskSize"))
+	g.Expect(errs[2].Field).To(Equal("spec.template.spec.awsLaunchTemplate.iamInstanceProfile"))
 }

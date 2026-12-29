@@ -125,6 +125,7 @@ func (w *AWSManagedMachinePoolTemplate) ValidateUpdate(ctx context.Context, oldO
 	}
 	allErrs = append(allErrs, validateManagedMachinePoolScaling(spec.Scaling, specPath.Child("scaling"))...)
 	allErrs = append(allErrs, validateManagedMachinePoolUpdateConfig(spec.UpdateConfig, specPath.Child("updateConfig"))...)
+	allErrs = append(allErrs, validateManagedMachinePoolRemoteAccess(spec.RemoteAccess, specPath.Child("remoteAccess"))...)
 	allErrs = append(allErrs, validateManagedMachinePoolLaunchTemplate(spec.AWSLaunchTemplate, spec.InstanceType, spec.DiskSize, specPath)...)
 	allErrs = append(allErrs, validateLifecycleHooks(spec.AWSLifecycleHooks, specPath.Child("lifecycleHooks"))...)
 	allErrs = append(allErrs, spec.AdditionalTags.ValidateWithPath(specPath.Child("additionalTags"))...)
