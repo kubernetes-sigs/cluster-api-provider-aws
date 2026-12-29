@@ -86,14 +86,14 @@ func (w *AWSMachinePoolTemplate) ValidateCreate(_ context.Context, obj runtime.O
 	allErrs = append(allErrs, validateMachinePoolDefaultCoolDown(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolRootVolume(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolNonRootVolumes(spec, specPath)...)
-	allErrs = append(allErrs, spec.AdditionalTags.Validate()...)
+	allErrs = append(allErrs, spec.AdditionalTags.ValidateWithPath(specPath.Child("additionalTags"))...)
 	allErrs = append(allErrs, validateMachinePoolSubnets(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolAdditionalSecurityGroups(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolSpotInstances(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolRefreshPreferences(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolInstanceMarketType(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolCapacityReservation(spec, specPath)...)
-	allErrs = append(allErrs, validateLifecycleHooks(spec.AWSLifecycleHooks)...)
+	allErrs = append(allErrs, validateLifecycleHooks(spec.AWSLifecycleHooks, specPath.Child("lifecycleHooks"))...)
 	allErrs = append(allErrs, validateMachinePoolIgnition(spec, specPath)...)
 
 	if len(allErrs) == 0 {
@@ -129,14 +129,14 @@ func (w *AWSMachinePoolTemplate) ValidateUpdate(_ context.Context, _, newObj run
 	allErrs = append(allErrs, validateMachinePoolDefaultCoolDown(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolRootVolume(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolNonRootVolumes(spec, specPath)...)
-	allErrs = append(allErrs, spec.AdditionalTags.Validate()...)
+	allErrs = append(allErrs, spec.AdditionalTags.ValidateWithPath(specPath.Child("additionalTags"))...)
 	allErrs = append(allErrs, validateMachinePoolSubnets(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolAdditionalSecurityGroups(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolSpotInstances(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolRefreshPreferences(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolInstanceMarketType(spec, specPath)...)
 	allErrs = append(allErrs, validateMachinePoolCapacityReservation(spec, specPath)...)
-	allErrs = append(allErrs, validateLifecycleHooks(spec.AWSLifecycleHooks)...)
+	allErrs = append(allErrs, validateLifecycleHooks(spec.AWSLifecycleHooks, specPath.Child("lifecycleHooks"))...)
 	allErrs = append(allErrs, validateMachinePoolIgnition(spec, specPath)...)
 
 	if len(allErrs) == 0 {

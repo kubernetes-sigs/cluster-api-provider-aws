@@ -81,7 +81,7 @@ func (w *AWSMachinePool) validateRefreshPreferences(r *expinfrav1.AWSMachinePool
 }
 
 func (w *AWSMachinePool) validateLifecycleHooks(r *expinfrav1.AWSMachinePool) field.ErrorList {
-	return validateLifecycleHooks(r.Spec.AWSLifecycleHooks)
+	return validateLifecycleHooks(r.Spec.AWSLifecycleHooks, field.NewPath("spec", "lifecycleHooks"))
 }
 
 func (w *AWSMachinePool) ignitionEnabled(r *expinfrav1.AWSMachinePool) bool {

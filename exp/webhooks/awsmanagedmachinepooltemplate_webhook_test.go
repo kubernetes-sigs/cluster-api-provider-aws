@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
+	infrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/api/v1beta2"
 	expinfrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/exp/api/v1beta2"
 	utildefaulting "sigs.k8s.io/cluster-api-provider-aws/v2/util/defaulting"
 )
@@ -666,4 +667,27 @@ func TestAWSManagedMachinePoolTemplateValidateUpdate(t *testing.T) {
 			g.Expect(warn).To(BeEmpty())
 		})
 	}
+}
+
+func TestAWSManagedMachinePoolTemplateValidateCreateFieldPaths(t *testing.T) {
+	g := NewWithT(t)
+
+	template := &expinfrav1.AWSManagedMachinePoolTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "default"},
+		Spec: expinfrav1.AWSManagedMachinePoolTemplateSpec{
+			Template: expinfrav1.AWSManagedMachinePoolTemplateResource{
+				Spec: expinfrav1.AWSManagedMachinePoolSpec{
+					AdditionalTags: infrav1.Tags{"aws:reserved": "v"},
+					AWSLifecycleHooks: []expinfrav1.AWSLifecycleHook{
+						{LifecycleTransition: expinfrav1.LifecycleHookTransitionInstanceLaunching},
+					},
+				},
+			},
+		},
+	}
+
+	_, err := (&AWSManagedMachinePoolTemplate{}).ValidateCreate(context.Background(), template)
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("spec.template.spec.additionalTags"))
+	g.Expect(err.Error()).To(ContainSubstring("spec.template.spec.lifecycleHooks[0].name"))
 }

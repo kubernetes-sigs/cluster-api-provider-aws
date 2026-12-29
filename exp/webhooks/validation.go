@@ -109,27 +109,28 @@ func validateManagedMachinePoolLaunchTemplate(lt *expinfrav1.AWSLaunchTemplate, 
 	return allErrs
 }
 
-func validateLifecycleHooks(hooks []expinfrav1.AWSLifecycleHook) field.ErrorList {
+func validateLifecycleHooks(hooks []expinfrav1.AWSLifecycleHook, fldPath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
 
-	for _, hook := range hooks {
+	for i, hook := range hooks {
+		hookPath := fldPath.Index(i)
 		if hook.Name == "" {
-			allErrs = append(allErrs, field.Required(field.NewPath("spec.lifecycleHooks.name"), "Name is required"))
+			allErrs = append(allErrs, field.Required(hookPath.Child("name"), "Name is required"))
 		}
 		if hook.NotificationTargetARN != nil && hook.RoleARN == nil {
-			allErrs = append(allErrs, field.Required(field.NewPath("spec.lifecycleHooks.roleARN"), "RoleARN is required if NotificationTargetARN is provided"))
+			allErrs = append(allErrs, field.Required(hookPath.Child("roleARN"), "RoleARN is required if NotificationTargetARN is provided"))
 		}
 		if hook.RoleARN != nil && hook.NotificationTargetARN == nil {
-			allErrs = append(allErrs, field.Required(field.NewPath("spec.lifecycleHooks.notificationTargetARN"), "NotificationTargetARN is required if RoleARN is provided"))
+			allErrs = append(allErrs, field.Required(hookPath.Child("notificationTargetARN"), "NotificationTargetARN is required if RoleARN is provided"))
 		}
 		if hook.LifecycleTransition != expinfrav1.LifecycleHookTransitionInstanceLaunching && hook.LifecycleTransition != expinfrav1.LifecycleHookTransitionInstanceTerminating {
-			allErrs = append(allErrs, field.Invalid(field.NewPath("spec.lifecycleHooks.lifecycleTransition"), hook.LifecycleTransition, fmt.Sprintf("LifecycleTransition must be either %q or %q", expinfrav1.LifecycleHookTransitionInstanceLaunching, expinfrav1.LifecycleHookTransitionInstanceTerminating)))
+			allErrs = append(allErrs, field.Invalid(hookPath.Child("lifecycleTransition"), hook.LifecycleTransition, fmt.Sprintf("LifecycleTransition must be either %q or %q", expinfrav1.LifecycleHookTransitionInstanceLaunching, expinfrav1.LifecycleHookTransitionInstanceTerminating)))
 		}
 		if hook.DefaultResult != nil && (*hook.DefaultResult != expinfrav1.LifecycleHookDefaultResultContinue && *hook.DefaultResult != expinfrav1.LifecycleHookDefaultResultAbandon) {
-			allErrs = append(allErrs, field.Invalid(field.NewPath("spec.lifecycleHooks.defaultResult"), *hook.DefaultResult, fmt.Sprintf("DefaultResult must be either %s or %s", expinfrav1.LifecycleHookDefaultResultContinue, expinfrav1.LifecycleHookDefaultResultAbandon)))
+			allErrs = append(allErrs, field.Invalid(hookPath.Child("defaultResult"), *hook.DefaultResult, fmt.Sprintf("DefaultResult must be either %s or %s", expinfrav1.LifecycleHookDefaultResultContinue, expinfrav1.LifecycleHookDefaultResultAbandon)))
 		}
 		if hook.HeartbeatTimeout != nil && (hook.HeartbeatTimeout.Seconds() < float64(30) || hook.HeartbeatTimeout.Seconds() > float64(172800)) {
-			allErrs = append(allErrs, field.Invalid(field.NewPath("spec.lifecycleHooks.heartbeatTimeout"), *hook.HeartbeatTimeout, "HeartbeatTimeout must be between 30 and 172800 seconds"))
+			allErrs = append(allErrs, field.Invalid(hookPath.Child("heartbeatTimeout"), *hook.HeartbeatTimeout, "HeartbeatTimeout must be between 30 and 172800 seconds"))
 		}
 	}
 

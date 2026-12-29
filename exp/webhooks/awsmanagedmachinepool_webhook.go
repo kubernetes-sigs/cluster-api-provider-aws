@@ -75,7 +75,7 @@ func (w *AWSManagedMachinePool) validateLaunchTemplate(r *expinfrav1.AWSManagedM
 }
 
 func (w *AWSManagedMachinePool) validateLifecycleHooks(r *expinfrav1.AWSManagedMachinePool) field.ErrorList {
-	return validateLifecycleHooks(r.Spec.AWSLifecycleHooks)
+	return validateLifecycleHooks(r.Spec.AWSLifecycleHooks, field.NewPath("spec", "lifecycleHooks"))
 }
 
 // ValidateCreate will do any extra validation when creating a AWSManagedMachinePool.

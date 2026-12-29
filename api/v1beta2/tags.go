@@ -75,6 +75,13 @@ func (t Tags) Merge(other Tags) {
 // Tag's key cannot have prefix "aws:".
 // Max count of User tags for a specific resource can be 50.
 func (t Tags) Validate() []*field.Error {
+	return t.ValidateWithPath(field.NewPath("spec", "additionalTags"))
+}
+
+// ValidateWithPath performs the same checks as Validate, reporting errors
+// against the given field path. Use it when the tags are not at
+// spec.additionalTags, for example in a template.
+func (t Tags) ValidateWithPath(fldPath *field.Path) []*field.Error {
 	// Defines the maximum number of user tags which can be created for a specific resource
 	const maxUserTagsAllowed = 50
 	var errs field.ErrorList
@@ -84,41 +91,41 @@ func (t Tags) Validate() []*field.Error {
 	for k, v := range t {
 		if len(k) < 1 {
 			errs = append(errs,
-				field.Invalid(field.NewPath("spec", "additionalTags"), k, "key cannot be empty"),
+				field.Invalid(fldPath, k, "key cannot be empty"),
 			)
 		}
 		if len(k) > 128 {
 			errs = append(errs,
-				field.Invalid(field.NewPath("spec", "additionalTags"), k, "key cannot be longer than 128 characters"),
+				field.Invalid(fldPath, k, "key cannot be longer than 128 characters"),
 			)
 		}
 		if len(v) > 256 {
 			errs = append(errs,
-				field.Invalid(field.NewPath("spec", "additionalTags"), v, "value cannot be longer than 256 characters"),
+				field.Invalid(fldPath, v, "value cannot be longer than 256 characters"),
 			)
 		}
 		if wrongUserTagNomenclature(k) {
 			errs = append(errs,
-				field.Invalid(field.NewPath("spec", "additionalTags"), k, "user created tag's key cannot have prefix aws:"),
+				field.Invalid(fldPath, k, "user created tag's key cannot have prefix aws:"),
 			)
 		}
 		val := re.MatchString(k)
 		if !val {
 			errs = append(errs,
-				field.Invalid(field.NewPath("spec", "additionalTags"), k, "key cannot have characters other than alphabets, numbers, spaces and _ . : / = + - @ ."),
+				field.Invalid(fldPath, k, "key cannot have characters other than alphabets, numbers, spaces and _ . : / = + - @ ."),
 			)
 		}
 		val = re.MatchString(v)
 		if !val {
 			errs = append(errs,
-				field.Invalid(field.NewPath("spec", "additionalTags"), v, "value cannot have characters other than alphabets, numbers, spaces and _ . : / = + - @ ."),
+				field.Invalid(fldPath, v, "value cannot have characters other than alphabets, numbers, spaces and _ . : / = + - @ ."),
 			)
 		}
 	}
 
 	if userTagCount > maxUserTagsAllowed {
 		errs = append(errs,
-			field.Invalid(field.NewPath("spec", "additionalTags"), t, "user created tags cannot be more than 50"),
+			field.Invalid(fldPath, t, "user created tags cannot be more than 50"),
 		)
 	}
 

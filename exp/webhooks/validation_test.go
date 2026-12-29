@@ -413,7 +413,7 @@ func TestValidateLifecycleHooks(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			g := NewWithT(t)
-			errs := validateLifecycleHooks(tt.hooks)
+			errs := validateLifecycleHooks(tt.hooks, field.NewPath("spec", "lifecycleHooks"))
 			if tt.wantErr {
 				g.Expect(errs).NotTo(BeEmpty())
 			} else {
@@ -603,4 +603,19 @@ func TestValidateManagedMachinePoolSpecImmutableLaunchTemplateNamePath(t *testin
 	errs := validateManagedMachinePoolSpecImmutable(oldSpec, newSpec, path)
 	g.Expect(errs).To(HaveLen(1))
 	g.Expect(errs[0].Field).To(Equal("spec.template.spec.awsLaunchTemplate.name"))
+}
+
+func TestValidateLifecycleHooksPath(t *testing.T) {
+	g := NewWithT(t)
+	path := field.NewPath("spec", "template", "spec", "lifecycleHooks")
+
+	hooks := []expinfrav1.AWSLifecycleHook{
+		{Name: "ok", LifecycleTransition: expinfrav1.LifecycleHookTransitionInstanceLaunching},
+		{LifecycleTransition: expinfrav1.LifecycleHookTransitionInstanceLaunching, RoleARN: ptr.To("arn")},
+	}
+
+	errs := validateLifecycleHooks(hooks, path)
+	g.Expect(errs).To(HaveLen(2))
+	g.Expect(errs[0].Field).To(Equal("spec.template.spec.lifecycleHooks[1].name"))
+	g.Expect(errs[1].Field).To(Equal("spec.template.spec.lifecycleHooks[1].notificationTargetARN"))
 }

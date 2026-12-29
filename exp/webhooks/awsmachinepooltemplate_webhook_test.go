@@ -275,3 +275,26 @@ func TestAWSMachinePoolTemplateSpecValidationEnforcedOnUpdate(t *testing.T) {
 	_, err = webhook.ValidateUpdate(context.Background(), template.DeepCopy(), template)
 	g.Expect(err).To(HaveOccurred())
 }
+
+func TestAWSMachinePoolTemplateValidateCreateFieldPaths(t *testing.T) {
+	g := NewWithT(t)
+
+	template := &expinfrav1.AWSMachinePoolTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "default"},
+		Spec: expinfrav1.AWSMachinePoolTemplateSpec{
+			Template: expinfrav1.AWSMachinePoolTemplateResource{
+				Spec: expinfrav1.AWSMachinePoolSpec{
+					AdditionalTags: infrav1.Tags{"aws:reserved": "v"},
+					AWSLifecycleHooks: []expinfrav1.AWSLifecycleHook{
+						{LifecycleTransition: expinfrav1.LifecycleHookTransitionInstanceLaunching},
+					},
+				},
+			},
+		},
+	}
+
+	_, err := (&AWSMachinePoolTemplate{}).ValidateCreate(context.Background(), template)
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("spec.template.spec.additionalTags"))
+	g.Expect(err.Error()).To(ContainSubstring("spec.template.spec.lifecycleHooks[0].name"))
+}

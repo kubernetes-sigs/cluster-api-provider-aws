@@ -74,8 +74,8 @@ func (w *AWSManagedMachinePoolTemplate) ValidateCreate(_ context.Context, obj ru
 	allErrs = append(allErrs, validateManagedMachinePoolUpdateConfig(spec.UpdateConfig, specPath.Child("updateConfig"))...)
 	allErrs = append(allErrs, validateManagedMachinePoolRemoteAccess(spec.RemoteAccess, specPath.Child("remoteAccess"))...)
 	allErrs = append(allErrs, validateManagedMachinePoolLaunchTemplate(spec.AWSLaunchTemplate, spec.InstanceType, spec.DiskSize, specPath)...)
-	allErrs = append(allErrs, validateLifecycleHooks(spec.AWSLifecycleHooks)...)
-	allErrs = append(allErrs, spec.AdditionalTags.Validate()...)
+	allErrs = append(allErrs, validateLifecycleHooks(spec.AWSLifecycleHooks, specPath.Child("lifecycleHooks"))...)
+	allErrs = append(allErrs, spec.AdditionalTags.ValidateWithPath(specPath.Child("additionalTags"))...)
 
 	if len(allErrs) == 0 {
 		return nil, nil
@@ -115,8 +115,8 @@ func (w *AWSManagedMachinePoolTemplate) ValidateUpdate(_ context.Context, oldObj
 	allErrs = append(allErrs, validateManagedMachinePoolScaling(spec.Scaling, specPath.Child("scaling"))...)
 	allErrs = append(allErrs, validateManagedMachinePoolUpdateConfig(spec.UpdateConfig, specPath.Child("updateConfig"))...)
 	allErrs = append(allErrs, validateManagedMachinePoolLaunchTemplate(spec.AWSLaunchTemplate, spec.InstanceType, spec.DiskSize, specPath)...)
-	allErrs = append(allErrs, validateLifecycleHooks(spec.AWSLifecycleHooks)...)
-	allErrs = append(allErrs, spec.AdditionalTags.Validate()...)
+	allErrs = append(allErrs, validateLifecycleHooks(spec.AWSLifecycleHooks, specPath.Child("lifecycleHooks"))...)
+	allErrs = append(allErrs, spec.AdditionalTags.ValidateWithPath(specPath.Child("additionalTags"))...)
 
 	if len(allErrs) > 0 {
 		return nil, apierrors.NewInvalid(
