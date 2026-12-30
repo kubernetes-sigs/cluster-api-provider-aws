@@ -43,6 +43,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/api/v1beta2"
+	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/converters"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/scope"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/test/helpers"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/test/mocks"
@@ -4031,6 +4032,184 @@ func TestService_getAdditionalTargetGroupHealthCheck(t *testing.T) {
 			if got := s.getAdditionalTargetGroupHealthCheck(tt.listener); !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("Service.getAdditionalTargetGroupHealthCheck() Got unexpected result:\n %v", cmp.Diff(got, tt.want))
 			}
+		})
+	}
+}
+
+func TestReconcileTargetGroupsAndListenersTags(t *testing.T) {
+	const (
+		namespace   = "foo"
+		clusterName = "bar"
+		elbName     = "bar-apiserver"
+		elbArn      = "arn::apiserver"
+		tgArn       = "arn::target-group"
+		listenerArn = "arn::listener"
+		vpcID       = "vpc-id"
+	)
+
+	desiredTags := map[string]string{
+		"keep":   "same",
+		"change": "new",
+		"add":    "value",
+	}
+
+	tests := []struct {
+		name          string
+		elbV2APIMocks func(m *mocks.MockELBV2APIMockRecorder)
+		wantErr       bool
+	}{
+		{
+			name: "adds, updates and removes tags on an existing target group and listener",
+			elbV2APIMocks: func(m *mocks.MockELBV2APIMockRecorder) {
+				m.DescribeTags(gomock.Any(), gomock.Eq(&elbv2.DescribeTagsInput{
+					ResourceArns: []string{tgArn, listenerArn},
+				})).Return(&elbv2.DescribeTagsOutput{
+					TagDescriptions: []elbv2types.TagDescription{
+						{
+							ResourceArn: aws.String(tgArn),
+							Tags: []elbv2types.Tag{
+								{Key: aws.String("keep"), Value: aws.String("same")},
+								{Key: aws.String("change"), Value: aws.String("old")},
+								{Key: aws.String("add"), Value: aws.String("value")},
+								{Key: aws.String("remove"), Value: aws.String("value")},
+							},
+						},
+						{
+							ResourceArn: aws.String(listenerArn),
+							Tags: []elbv2types.Tag{
+								{Key: aws.String("keep"), Value: aws.String("same")},
+								{Key: aws.String("change"), Value: aws.String("new")},
+							},
+						},
+					},
+				}, nil)
+				// Tags are removed before new ones are added, to stay within the tag limit.
+				gomock.InOrder(
+					m.RemoveTags(gomock.Any(), gomock.Eq(&elbv2.RemoveTagsInput{
+						ResourceArns: []string{tgArn},
+						TagKeys:      []string{"remove"},
+					})).Return(&elbv2.RemoveTagsOutput{}, nil),
+					m.AddTags(gomock.Any(), gomock.Eq(&elbv2.AddTagsInput{
+						ResourceArns: []string{tgArn},
+						Tags:         []elbv2types.Tag{{Key: aws.String("change"), Value: aws.String("new")}},
+					})).Return(&elbv2.AddTagsOutput{}, nil),
+				)
+				m.AddTags(gomock.Any(), gomock.Eq(&elbv2.AddTagsInput{
+					ResourceArns: []string{listenerArn},
+					Tags:         []elbv2types.Tag{{Key: aws.String("add"), Value: aws.String("value")}},
+				})).Return(&elbv2.AddTagsOutput{}, nil)
+			},
+		},
+		{
+			name: "does not change tags that are already up to date",
+			elbV2APIMocks: func(m *mocks.MockELBV2APIMockRecorder) {
+				upToDate := converters.MapToV2Tags(desiredTags)
+				m.DescribeTags(gomock.Any(), gomock.Eq(&elbv2.DescribeTagsInput{
+					ResourceArns: []string{tgArn, listenerArn},
+				})).Return(&elbv2.DescribeTagsOutput{
+					TagDescriptions: []elbv2types.TagDescription{
+						{ResourceArn: aws.String(tgArn), Tags: upToDate},
+						{ResourceArn: aws.String(listenerArn), Tags: upToDate},
+					},
+				}, nil)
+			},
+		},
+		{
+			name: "returns an error when tags cannot be described",
+			elbV2APIMocks: func(m *mocks.MockELBV2APIMockRecorder) {
+				m.DescribeTags(gomock.Any(), gomock.Any()).Return(nil, errors.New("describe tags failed"))
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			mockCtrl := gomock.NewController(t)
+			defer mockCtrl.Finish()
+			elbV2APIMocks := mocks.NewMockELBV2API(mockCtrl)
+
+			scheme, err := setupScheme()
+			g.Expect(err).NotTo(HaveOccurred())
+			clusterScope, err := scope.NewClusterScope(scope.ClusterScopeParams{
+				Client: fake.NewClientBuilder().WithScheme(scheme).Build(),
+				Cluster: &clusterv1.Cluster{
+					ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: clusterName},
+				},
+				AWSCluster: &infrav1.AWSCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: clusterName},
+					Spec: infrav1.AWSClusterSpec{
+						ControlPlaneLoadBalancer: &infrav1.AWSLoadBalancerSpec{
+							Name:             aws.String(elbName),
+							LoadBalancerType: infrav1.LoadBalancerTypeNLB,
+						},
+						NetworkSpec: infrav1.NetworkSpec{VPC: infrav1.VPCSpec{ID: vpcID}},
+					},
+				},
+			})
+			g.Expect(err).NotTo(HaveOccurred())
+
+			// The target group and the listener already exist, so nothing is created.
+			m := elbV2APIMocks.EXPECT()
+			m.DescribeTargetGroups(gomock.Any(), gomock.Eq(&elbv2.DescribeTargetGroupsInput{
+				LoadBalancerArn: aws.String(elbArn),
+			})).Return(&elbv2.DescribeTargetGroupsOutput{
+				TargetGroups: []elbv2types.TargetGroup{
+					{
+						TargetGroupArn:  aws.String(tgArn),
+						TargetGroupName: aws.String("apiserver-target-1"),
+						Port:            aws.Int32(infrav1.DefaultAPIServerPort),
+						Protocol:        elbv2types.ProtocolEnumTcp,
+					},
+				},
+			}, nil)
+			m.DescribeListeners(gomock.Any(), gomock.Eq(&elbv2.DescribeListenersInput{
+				LoadBalancerArn: aws.String(elbArn),
+			})).Return(&elbv2.DescribeListenersOutput{
+				Listeners: []elbv2types.Listener{
+					{
+						ListenerArn: aws.String(listenerArn),
+						DefaultActions: []elbv2types.Action{
+							{TargetGroupArn: aws.String(tgArn), Type: elbv2types.ActionTypeEnumForward},
+						},
+					},
+				},
+			}, nil)
+			tc.elbV2APIMocks(m)
+
+			s := &Service{
+				scope:       clusterScope,
+				ELBV2Client: elbV2APIMocks,
+			}
+
+			spec := &infrav1.LoadBalancer{
+				ARN:  elbArn,
+				Name: elbName,
+				Tags: desiredTags,
+				ELBListeners: []infrav1.Listener{
+					{
+						Protocol: "TCP",
+						Port:     infrav1.DefaultAPIServerPort,
+						TargetGroup: infrav1.TargetGroupSpec{
+							Name:     "apiserver-target-2",
+							Port:     infrav1.DefaultAPIServerPort,
+							Protocol: "TCP",
+							VpcID:    vpcID,
+						},
+					},
+				},
+				LoadBalancerType: infrav1.LoadBalancerTypeNLB,
+			}
+
+			tgs, listeners, err := s.reconcileTargetGroupsAndListeners(context.TODO(), spec.ARN, spec, clusterScope.ControlPlaneLoadBalancer())
+			if tc.wantErr {
+				g.Expect(err).To(HaveOccurred())
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(tgs).To(BeEmpty())
+			g.Expect(listeners).To(BeEmpty())
 		})
 	}
 }
