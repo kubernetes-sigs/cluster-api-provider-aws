@@ -116,6 +116,7 @@ Example:
 Below, an `AWSClusterRoleIdentity` instance, which will be used by `AWSCluster` "test", is created.
 This role will be assumed by the source identity at runtime. Source identity can be of any identity type.
 Role is assumed in the beginning once and after, whenever the assumed role's credentials are expired.
+CAPA requests an STS session of at least 1800 seconds, even when `durationSeconds` is 900 or omitted. It refreshes cached credentials 20 minutes before session expiry so a 15-minute EKS token is not signed with credentials that expire first. Values of 1800 seconds or more are used as configured.
 
 This snippet illustrates the connection between `AWSCluster`and the `AWSClusterRoleIdentity`, however this is not a working example.
 Please view a full example below.
@@ -157,7 +158,7 @@ metadata:
 spec:
   allowedNamespaces:
     list: []
-  durationSeconds: 900 # default and min value is 900 seconds
+  durationSeconds: 900 # accepted by the API; CAPA requests an 1800-second STS session
   roleARN: arn:aws:iam::11122233344:role/multi-tenancy-role
   sessionName: multi-tenancy-role-session
   sourceIdentityRef:

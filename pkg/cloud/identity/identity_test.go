@@ -112,7 +112,7 @@ func TestAWSStaticPrincipalTypeProvider(t *testing.T) {
 				m.AssumeRole(gomock.Any(), &sts.AssumeRoleInput{
 					RoleArn:         aws.String(roleIdentity.Spec.RoleArn),
 					RoleSessionName: aws.String(roleIdentity.Spec.SessionName),
-					DurationSeconds: aws.Int32(roleIdentity.Spec.DurationSeconds),
+					DurationSeconds: aws.Int32(1800),
 				}).Return(&sts.AssumeRoleOutput{
 					Credentials: &ststypes.Credentials{
 						AccessKeyId:     aws.String("assumedAccessKeyId"),
@@ -129,7 +129,7 @@ func TestAWSStaticPrincipalTypeProvider(t *testing.T) {
 				SessionToken:    "assumedSessionToken",
 				Source:          "AssumeRoleProvider",
 				CanExpire:       true,
-				Expires:         expiresAt,
+				Expires:         expiresAt.Add(-20 * time.Minute),
 			},
 		},
 		{
@@ -139,7 +139,7 @@ func TestAWSStaticPrincipalTypeProvider(t *testing.T) {
 				m.AssumeRole(gomock.Any(), &sts.AssumeRoleInput{
 					RoleArn:         aws.String(roleIdentity.Spec.RoleArn),
 					RoleSessionName: aws.String(roleIdentity.Spec.SessionName),
-					DurationSeconds: aws.Int32(roleIdentity.Spec.DurationSeconds),
+					DurationSeconds: aws.Int32(1800),
 				}).Return(&sts.AssumeRoleOutput{
 					Credentials: &ststypes.Credentials{
 						AccessKeyId:     aws.String("assumedAccessKeyId"),
@@ -152,7 +152,7 @@ func TestAWSStaticPrincipalTypeProvider(t *testing.T) {
 				m.AssumeRole(gomock.Any(), &sts.AssumeRoleInput{
 					RoleArn:         aws.String(roleIdentity2.Spec.RoleArn),
 					RoleSessionName: aws.String(roleIdentity2.Spec.SessionName),
-					DurationSeconds: aws.Int32(roleIdentity2.Spec.DurationSeconds),
+					DurationSeconds: aws.Int32(1800),
 				}).Return(&sts.AssumeRoleOutput{
 					Credentials: &ststypes.Credentials{
 						AccessKeyId:     aws.String("assumedAccessKeyId2"),
@@ -169,7 +169,7 @@ func TestAWSStaticPrincipalTypeProvider(t *testing.T) {
 				SessionToken:    "assumedSessionToken2",
 				Source:          "AssumeRoleProvider",
 				CanExpire:       true,
-				Expires:         expiresAt,
+				Expires:         expiresAt.Add(-20 * time.Minute),
 			},
 		},
 	}
@@ -192,4 +192,163 @@ func TestAWSStaticPrincipalTypeProvider(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAssumeRoleDuration(t *testing.T) {
+	for _, tc := range []struct {
+		configured int32
+		want       time.Duration
+	}{
+		{configured: 0, want: 30 * time.Minute},
+		{configured: 900, want: 30 * time.Minute},
+		{configured: 1799, want: 30 * time.Minute},
+		{configured: 1800, want: 30 * time.Minute},
+		{configured: 3600, want: time.Hour},
+	} {
+		if got := assumeRoleDuration(tc.configured); got != tc.want {
+			t.Errorf("assumeRoleDuration(%d) = %s, want %s", tc.configured, got, tc.want)
+		}
+	}
+}
+
+func TestAssumeRoleCredentialsCacheExpiryWindow(t *testing.T) {
+	newRoleProvider := func(durationSeconds int32, stsClient *mock_stsiface.MockSTSClient) *AWSRolePrincipalTypeProvider {
+		staticProvider := NewAWSStaticPrincipalTypeProvider(&infrav1.AWSClusterStaticIdentity{}, &corev1.Secret{
+			Data: map[string][]byte{
+				"AccessKeyID":     []byte("static-AccessKeyID"),
+				"SecretAccessKey": []byte("static-SecretAccessKey"),
+			},
+		})
+		return &AWSRolePrincipalTypeProvider{
+			Principal: &infrav1.AWSClusterRoleIdentity{
+				Spec: infrav1.AWSClusterRoleIdentitySpec{
+					AWSRoleSpec: infrav1.AWSRoleSpec{
+						RoleArn:         "arn:aws:iam::123456789012:role/test",
+						SessionName:     "test-session",
+						DurationSeconds: durationSeconds,
+					},
+				},
+			},
+			region:         "us-west-2",
+			sourceProvider: staticProvider,
+			stsClient:      stsClient,
+		}
+	}
+
+	assumeRoleOutput := func(accessKey string, expiration time.Time) *sts.AssumeRoleOutput {
+		return &sts.AssumeRoleOutput{
+			Credentials: &ststypes.Credentials{
+				AccessKeyId:     aws.String(accessKey),
+				SecretAccessKey: aws.String("secret"),
+				SessionToken:    aws.String("token"),
+				Expiration:      aws.Time(expiration),
+			},
+		}
+	}
+
+	t.Run("renews credentials within 20-minute expiry window for 1-hour session", func(t *testing.T) {
+		g := NewWithT(t)
+		mockCtrl := gomock.NewController(t)
+		defer mockCtrl.Finish()
+
+		stsMock := mock_stsiface.NewMockSTSClient(mockCtrl)
+		now := time.Now()
+		gomock.InOrder(
+			stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(
+				assumeRoleOutput("expiring-soon", now.Add(14*time.Minute)), nil,
+			).Times(1),
+			stsMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(
+				assumeRoleOutput("refreshed", now.Add(60*time.Minute)), nil,
+			).Times(1),
+		)
+
+		roleProvider := newRoleProvider(3600, stsMock)
+
+		creds, err := roleProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("expiring-soon"))
+
+		creds, err = roleProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("refreshed"))
+
+		creds, err = roleProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("refreshed"))
+	})
+
+	t.Run("uses 30-minute STS session for configured 900s duration", func(t *testing.T) {
+		g := NewWithT(t)
+		mockCtrl := gomock.NewController(t)
+		defer mockCtrl.Finish()
+		g.Expect(assumeRoleDuration(900)).To(Equal(30 * time.Minute))
+
+		now := time.Now()
+
+		stsFreshMock := mock_stsiface.NewMockSTSClient(mockCtrl)
+		stsFreshMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(
+			assumeRoleOutput("short-fresh", now.Add(30*time.Minute)), nil,
+		).Times(1)
+
+		freshProvider := newRoleProvider(900, stsFreshMock)
+		creds, err := freshProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("short-fresh"))
+
+		creds, err = freshProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("short-fresh"))
+
+		stsExpiringMock := mock_stsiface.NewMockSTSClient(mockCtrl)
+		gomock.InOrder(
+			stsExpiringMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(
+				assumeRoleOutput("short-expiring", now.Add(19*time.Minute)), nil,
+			).Times(1),
+			stsExpiringMock.EXPECT().AssumeRole(gomock.Any(), gomock.Any()).Return(
+				assumeRoleOutput("short-refreshed", now.Add(30*time.Minute)), nil,
+			).Times(1),
+		)
+
+		expiringProvider := newRoleProvider(900, stsExpiringMock)
+		creds, err = expiringProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("short-expiring"))
+
+		creds, err = expiringProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("short-refreshed"))
+
+		creds, err = expiringProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("short-refreshed"))
+	})
+
+	t.Run("uses 30-minute STS session when duration is omitted", func(t *testing.T) {
+		g := NewWithT(t)
+		mockCtrl := gomock.NewController(t)
+		defer mockCtrl.Finish()
+
+		g.Expect(assumeRoleDuration(0)).To(Equal(30 * time.Minute))
+
+		now := time.Now()
+		stsMock := mock_stsiface.NewMockSTSClient(mockCtrl)
+		stsMock.EXPECT().AssumeRole(gomock.Any(), &sts.AssumeRoleInput{
+			RoleArn:         aws.String("arn:aws:iam::123456789012:role/test"),
+			RoleSessionName: aws.String("test-session"),
+			DurationSeconds: aws.Int32(1800),
+		}).Return(
+			assumeRoleOutput("default-duration-creds", now.Add(30*time.Minute)), nil,
+		).Times(1)
+
+		roleProvider := newRoleProvider(0, stsMock)
+		creds, err := roleProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("default-duration-creds"))
+		g.Expect(creds.Expires.After(now)).To(BeTrue(), "expected cached credentials to remain valid when DurationSeconds is omitted")
+
+		// A second retrieval must hit the cache instead of re-calling STS.
+		creds, err = roleProvider.Retrieve(context.Background())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(creds.AccessKeyID).To(Equal("default-duration-creds"))
+	})
 }

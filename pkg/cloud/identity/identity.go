@@ -64,6 +64,24 @@ func NewAWSStaticPrincipalTypeProvider(identity *infrav1.AWSClusterStaticIdentit
 	}
 }
 
+// defaultAssumeRoleExpiryWindow refreshes assumed-role credentials well ahead of
+// expiration so downstream tokens (such as 15-minute EKS bearer tokens) are not
+// minted from credentials that expire before the token itself.
+const defaultAssumeRoleExpiryWindow = 20 * time.Minute
+
+// A 15-minute EKS token must be signed by credentials that outlive the token.
+// A 30-minute session with a 20-minute cache window leaves at least 20 minutes
+// on the underlying STS credentials whenever the cache supplies them.
+const minimumAssumeRoleDuration = 30 * time.Minute
+
+func assumeRoleDuration(durationSeconds int32) time.Duration {
+	duration := time.Duration(durationSeconds) * time.Second
+	if duration < minimumAssumeRoleDuration {
+		return minimumAssumeRoleDuration
+	}
+	return duration
+}
+
 // GetAssumeRoleCredentialsCache will return the CredentialsCache of a given AWSRolePrincipalTypeProvider.
 func GetAssumeRoleCredentialsCache(ctx context.Context, roleIdentityProvider *AWSRolePrincipalTypeProvider, optFns []func(*config.LoadOptions) error) (*aws.CredentialsCache, error) {
 	cfg, err := config.LoadDefaultConfig(ctx, optFns...)
@@ -83,14 +101,16 @@ func GetAssumeRoleCredentialsCache(ctx context.Context, roleIdentityProvider *AW
 		if roleIdentityProvider.Principal.Spec.InlinePolicy != "" {
 			o.Policy = aws.String(roleIdentityProvider.Principal.Spec.InlinePolicy)
 		}
-		o.Duration = time.Duration(roleIdentityProvider.Principal.Spec.DurationSeconds) * time.Second
+		o.Duration = assumeRoleDuration(roleIdentityProvider.Principal.Spec.DurationSeconds)
 		// For testing
 		if roleIdentityProvider.stsClient != nil {
 			o.Client = roleIdentityProvider.stsClient
 		}
 	})
 
-	return aws.NewCredentialsCache(credsProvider), nil
+	return aws.NewCredentialsCache(credsProvider, func(o *aws.CredentialsCacheOptions) {
+		o.ExpiryWindow = defaultAssumeRoleExpiryWindow
+	}), nil
 }
 
 // NewAWSRolePrincipalTypeProvider will create a new AWSRolePrincipalTypeProvider from an AWSClusterRoleIdentity.
