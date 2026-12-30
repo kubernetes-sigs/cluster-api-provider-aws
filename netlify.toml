@@ -43,3 +43,52 @@
     to = "http://main.cluster-api-aws.sigs.k8s.io/:splat"
     status = 301
     force = true
+
+# The Cluster API quick start is embedded from the Cluster API book and uses
+# relative links based on its own layout. Redirect the ones that have no
+# equivalent page in this book. HTTP redirects keep the URL fragment.
+[[redirects]]
+    from = "/reference/providers.html"
+    to = "https://cluster-api.sigs.k8s.io/reference/providers.html"
+    status = 301
+
+[[redirects]]
+    from = "/reference/feature-gates.html"
+    to = "https://main.cluster-api.sigs.k8s.io/reference/feature-gates.html"
+    status = 301
+
+[[redirects]]
+    from = "/reference/clusterctl/overview.html"
+    to = "https://cluster-api.sigs.k8s.io/clusterctl/overview.html"
+    status = 301
+
+[[redirects]]
+    from = "/reference/clusterctl/commands/:command.html"
+    to = "https://cluster-api.sigs.k8s.io/clusterctl/commands/:command.html"
+    status = 301
+
+[[redirects]]
+    from = "/reference/clusterctl/developers.html"
+    to = "https://cluster-api.sigs.k8s.io/clusterctl/developers.html"
+    status = 301
+
+[[redirects]]
+    from = "/guide/troubleshooting.html"
+    to = "https://cluster-api.sigs.k8s.io/user/troubleshooting.html"
+    status = 301
+
+[[redirects]]
+    from = "/guide/security/pod-security-standards.html"
+    to = "https://cluster-api.sigs.k8s.io/security/pod-security-standards.html"
+    status = 301
+
+[[redirects]]
+    from = "/developer/providers/contracts/control-plane.html"
+    to = "https://cluster-api.sigs.k8s.io/developer/providers/contracts/control-plane.html"
+    status = 301
+
+# The reference section used to live under /topics/reference.
+[[redirects]]
+    from = "/topics/reference/:page.html"
+    to = "/reference/:page.html"
+    status = 301
