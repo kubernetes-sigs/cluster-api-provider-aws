@@ -370,3 +370,36 @@ func getSortFieldErrorsFunc(errs []*field.Error) func(i, j int) bool {
 		return iBV < jBV
 	}
 }
+
+func TestTagsValidateWithPath(t *testing.T) {
+	path := field.NewPath("spec", "template", "spec", "additionalTags")
+
+	tests := []struct {
+		name string
+		self Tags
+	}{
+		{name: "invalid key", self: Tags{"aws:reserved": "value"}},
+		{name: "invalid value", self: Tags{"key": strings.Repeat("v", 257)}},
+		{name: "too many tags", self: func() Tags {
+			tags := Tags{}
+			for i := range 51 {
+				tags[strings.Repeat("k", i+1)] = "v"
+			}
+			return tags
+		}()},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out := tc.self.ValidateWithPath(path)
+			if len(out) == 0 {
+				t.Fatal("expected errors, got none")
+			}
+			for _, err := range out {
+				if err.Field != path.String() {
+					t.Errorf("expected field %q, got %q", path.String(), err.Field)
+				}
+			}
+		})
+	}
+}
