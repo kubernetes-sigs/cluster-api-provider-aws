@@ -27,22 +27,27 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/smithy-go"
+	"github.com/go-logr/logr"
 	"github.com/golang/mock/gomock"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/api/v1beta2"
+	ekscontrolplanev1 "sigs.k8s.io/cluster-api-provider-aws/v2/controlplane/eks/api/v1beta2"
 	expinfrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/exp/api/v1beta2"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/awserrors"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/scope"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/services"
+	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/services/mock_services"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/services/ssm/mock_ssmiface"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/services/userdata"
+	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/logger"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/test/mocks"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 )
@@ -2314,6 +2319,186 @@ func TestDiscoverLaunchTemplateAMIForEKS(t *testing.T) {
 			s.SSMClient = ssmMock
 
 			id, err := s.DiscoverLaunchTemplateAMI(context.TODO(), ms)
+			tc.check(g, id, err)
+		})
+	}
+}
+
+func TestReconcileLaunchTemplateForManagedMachinePool(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	userData := []byte("user-data")
+	userDataSecretKey := types.NamespacedName{Namespace: "default", Name: "bootstrap-data"}
+
+	testCases := []struct {
+		name              string
+		awsLaunchTemplate *expinfrav1.AWSLaunchTemplate
+		existingAMI       *string
+		expect            func(m *mock_services.MockEC2InterfaceMockRecorder)
+		wantErr           bool
+	}{
+		{
+			name:              "Should not look up an AMI if EKS selects it",
+			awsLaunchTemplate: &expinfrav1.AWSLaunchTemplate{},
+			expect: func(m *mock_services.MockEC2InterfaceMockRecorder) {
+				m.DiscoverLaunchTemplateAMI(gomock.Any(), gomock.Any()).Times(0)
+				m.LaunchTemplateNeedsUpdate(gomock.Any(), gomock.Any(), gomock.Any()).Return(false, services.LaunchTemplateNeedsUpdateReasonNone, nil)
+			},
+		},
+		{
+			name:              "Should keep the AMI of an existing launch template",
+			awsLaunchTemplate: &expinfrav1.AWSLaunchTemplate{},
+			existingAMI:       aws.String("ami-123"),
+			expect: func(m *mock_services.MockEC2InterfaceMockRecorder) {
+				m.DiscoverLaunchTemplateAMI(gomock.Any(), gomock.Any()).Return(aws.String("ami-123"), nil)
+				m.LaunchTemplateNeedsUpdate(gomock.Any(), gomock.Any(), gomock.Any()).Return(false, services.LaunchTemplateNeedsUpdateReasonNone, nil)
+			},
+		},
+		{
+			name: "Should return error if an AMI is added to an existing launch template without one",
+			awsLaunchTemplate: &expinfrav1.AWSLaunchTemplate{
+				AMI: infrav1.AMIReference{ID: aws.String("ami-123")},
+			},
+			expect: func(m *mock_services.MockEC2InterfaceMockRecorder) {
+				m.DiscoverLaunchTemplateAMI(gomock.Any(), gomock.Any()).Times(0)
+			},
+			wantErr: true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			scheme, err := setupScheme()
+			g.Expect(err).NotTo(HaveOccurred())
+			client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Namespace: userDataSecretKey.Namespace, Name: userDataSecretKey.Name},
+				Data:       map[string][]byte{"value": userData},
+			}).Build()
+
+			mcps, err := setupNewManagedControlPlaneScope(client)
+			g.Expect(err).NotTo(HaveOccurred())
+
+			mmps := &scope.ManagedMachinePoolScope{
+				Logger:       *logger.NewLogger(logr.Discard()),
+				Client:       client,
+				ControlPlane: &ekscontrolplanev1.AWSManagedControlPlane{ObjectMeta: metav1.ObjectMeta{Name: "cp"}},
+				ManagedMachinePool: &expinfrav1.AWSManagedMachinePool{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "mmp"},
+					Spec: expinfrav1.AWSManagedMachinePoolSpec{
+						AMIType:           ptr.To(expinfrav1.Al2023x86_64),
+						AWSLaunchTemplate: tc.awsLaunchTemplate,
+					},
+					Status: expinfrav1.AWSManagedMachinePoolStatus{
+						LaunchTemplateID:      aws.String("lt-123"),
+						LaunchTemplateVersion: aws.String("1"),
+					},
+				},
+				MachinePool: &clusterv1.MachinePool{
+					Spec: clusterv1.MachinePoolSpec{
+						Template: clusterv1.MachineTemplateSpec{
+							Spec: clusterv1.MachineSpec{
+								Bootstrap: clusterv1.Bootstrap{DataSecretName: aws.String(userDataSecretKey.Name)},
+							},
+						},
+					},
+				},
+				EC2Scope: mcps,
+			}
+
+			ec2Svc := mock_services.NewMockEC2Interface(mockCtrl)
+			ec2Svc.EXPECT().GetLaunchTemplate("cp-mmp").Return(
+				&expinfrav1.AWSLaunchTemplate{Name: "cp-mmp", AMI: infrav1.AMIReference{ID: tc.existingAMI}},
+				userdata.ComputeHash(userData),
+				&userDataSecretKey,
+				nil,
+				nil)
+			// No change, so there must not be a new launch template version
+			ec2Svc.EXPECT().CreateLaunchTemplateVersion(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			tc.expect(ec2Svc.EXPECT())
+
+			s := NewService(mcps)
+			_, err = s.ReconcileLaunchTemplate(context.TODO(), mmps, mmps, nil, ec2Svc, nil, nil, nil, nil)
+			if tc.wantErr {
+				g.Expect(err).To(HaveOccurred())
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+		})
+	}
+}
+
+func TestCreateLaunchTemplateWithoutAMI(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	userDataSecretKey := types.NamespacedName{
+		Namespace: "bootstrap-secret-ns",
+		Name:      "bootstrap-secret",
+	}
+
+	testCases := []struct {
+		name       string
+		rootVolume *infrav1.Volume
+		expect     func(m *mocks.MockEC2APIMockRecorder)
+		check      func(g *WithT, id string, err error)
+	}{
+		{
+			name:       "Should create launch template without AMI and use the configured root device name",
+			rootVolume: &infrav1.Volume{DeviceName: "/dev/xvda", Size: 100},
+			expect: func(m *mocks.MockEC2APIMockRecorder) {
+				m.CreateLaunchTemplate(context.TODO(), gomock.AssignableToTypeOf(&ec2.CreateLaunchTemplateInput{})).
+					DoAndReturn(func(_ context.Context, input *ec2.CreateLaunchTemplateInput, _ ...func(*ec2.Options)) (*ec2.CreateLaunchTemplateOutput, error) {
+						if input.LaunchTemplateData.ImageId != nil {
+							t.Fatalf("expected no ImageId, got %q", *input.LaunchTemplateData.ImageId)
+						}
+						if len(input.LaunchTemplateData.BlockDeviceMappings) != 1 || aws.ToString(input.LaunchTemplateData.BlockDeviceMappings[0].DeviceName) != "/dev/xvda" {
+							t.Fatalf("expected one block device mapping for /dev/xvda, got %+v", input.LaunchTemplateData.BlockDeviceMappings)
+						}
+						return &ec2.CreateLaunchTemplateOutput{
+							LaunchTemplate: &ec2types.LaunchTemplate{LaunchTemplateId: aws.String("lt-123")},
+						}, nil
+					})
+			},
+			check: func(g *WithT, id string, err error) {
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(id).To(Equal("lt-123"))
+			},
+		},
+		{
+			name:       "Should return error if root volume has no device name",
+			rootVolume: &infrav1.Volume{Size: 100},
+			check: func(g *WithT, id string, err error) {
+				g.Expect(err).To(HaveOccurred())
+				g.Expect(id).To(BeEmpty())
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			scheme, err := setupScheme()
+			g.Expect(err).NotTo(HaveOccurred())
+			client := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+			cs, err := setupClusterScope(client)
+			g.Expect(err).NotTo(HaveOccurred())
+			mockEC2Client := mocks.NewMockEC2API(mockCtrl)
+
+			ms, err := setupMachinePoolScope(client, cs)
+			g.Expect(err).NotTo(HaveOccurred())
+			ms.AWSMachinePool.Spec.AWSLaunchTemplate.RootVolume = tc.rootVolume
+
+			s := NewService(cs)
+			s.EC2Client = mockEC2Client
+
+			if tc.expect != nil {
+				tc.expect(mockEC2Client.EXPECT())
+			}
+
+			id, err := s.CreateLaunchTemplate(ms, nil, userDataSecretKey, []byte{1, 0, 0}, testBootstrapDataHash)
 			tc.check(g, id, err)
 		})
 	}

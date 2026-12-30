@@ -276,6 +276,11 @@ func (m *MachinePoolScope) IsEKSManaged() bool {
 	return m.InfraCluster.InfraCluster().GetObjectKind().GroupVersionKind().Kind == ekscontrolplanev1.AWSManagedControlPlaneKind
 }
 
+// IsAMIManagedByEKS returns false. The launch template of an AWSMachinePool always sets an AMI.
+func (m *MachinePoolScope) IsAMIManagedByEKS() bool {
+	return false
+}
+
 // SubnetIDs returns the machine pool subnet IDs.
 func (m *MachinePoolScope) SubnetIDs(subnetIDs []string) ([]string, error) {
 	strategy, err := newDefaultSubnetPlacementStrategy(&m.Logger)
