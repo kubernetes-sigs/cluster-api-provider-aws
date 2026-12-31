@@ -62,16 +62,8 @@ func (s *Service) reconcileCluster(ctx context.Context) error {
 			return errors.Wrap(err, "failed to create cluster")
 		}
 	} else {
-		tagKey := infrav1.ClusterAWSCloudProviderTagKey(eksClusterName)
-		ownedTag := aws.String(cluster.Tags[tagKey])
-		// Prior to https://github.com/kubernetes-sigs/cluster-api-provider-aws/pull/3573,
-		// Clusters were tagged using s.scope.Name()
-		// To support upgrading older clusters, check for both tags
-		oldTagKey := infrav1.ClusterAWSCloudProviderTagKey(s.scope.Name())
-		oldOwnedTag := aws.String(cluster.Tags[oldTagKey])
-
-		if ownedTag == nil && oldOwnedTag == nil {
-			return fmt.Errorf("EKS cluster resource %q must have a tag with key %q or %q", eksClusterName, oldTagKey, tagKey)
+		if err := s.checkEKSClusterOwnership(cluster); err != nil {
+			return err
 		}
 
 		s.scope.Debug("Found owned EKS cluster in AWS", "cluster", klog.KRef("", eksClusterName))
@@ -267,6 +259,13 @@ func (s *Service) deleteCluster(ctx context.Context) error {
 		return nil
 	}
 
+	// Returning an error, rather than skipping, also stops the control plane's later cleanup
+	// of IAM, OIDC and network resources that the cluster may still use.
+	if err := s.checkEKSClusterOwnership(cluster); err != nil {
+		record.Warnf(s.scope.ControlPlane, "FailedDeleteEKSCluster", "Refusing to delete EKS cluster %s: %v", eksClusterName, err)
+		return errors.Wrap(err, "refusing to delete EKS cluster")
+	}
+
 	err = s.deleteClusterAndWait(ctx, cluster)
 	if err != nil {
 		record.Warnf(s.scope.ControlPlane, "FailedDeleteEKSCluster", "Failed to delete EKS cluster %s: %v", s.scope.KubernetesClusterName(), err)
@@ -274,6 +273,21 @@ func (s *Service) deleteCluster(ctx context.Context) error {
 	}
 	record.Eventf(s.scope.ControlPlane, "SuccessfulDeleteEKSCluster", "Deleted EKS Cluster %s", s.scope.KubernetesClusterName())
 
+	return nil
+}
+
+// checkEKSClusterOwnership returns an error unless an EKS cluster carries the ownership tag this
+// control plane sets when it creates a cluster. Prior to https://github.com/kubernetes-sigs/cluster-api-provider-aws/pull/3573,
+// clusters were tagged using s.scope.Name(), so that key is accepted too.
+func (s *Service) checkEKSClusterOwnership(cluster *ekstypes.Cluster) error {
+	eksClusterName := s.scope.KubernetesClusterName()
+	tagKey := infrav1.ClusterAWSCloudProviderTagKey(eksClusterName)
+	oldTagKey := infrav1.ClusterAWSCloudProviderTagKey(s.scope.Name())
+	_, owned := cluster.Tags[tagKey]
+	_, oldOwned := cluster.Tags[oldTagKey]
+	if !owned && !oldOwned {
+		return fmt.Errorf("EKS cluster resource %q must have a tag with key %q or %q", eksClusterName, oldTagKey, tagKey)
+	}
 	return nil
 }
 
