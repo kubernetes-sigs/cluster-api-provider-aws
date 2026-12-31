@@ -877,6 +877,51 @@ func TestAWSMachineCreate(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "error when Nitro Enclaves and AMD SEV-SNP are both enabled",
+			machine: &infrav1.AWSMachine{
+				Spec: infrav1.AWSMachineSpec{
+					InstanceType: "test",
+					EnclaveOptions: &infrav1.EnclaveOptions{
+						Enabled: aws.Bool(true),
+					},
+					CPUOptions: infrav1.CPUOptions{
+						ConfidentialCompute: infrav1.AWSConfidentialComputePolicySEVSNP,
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "Nitro Enclaves enabled with AMD SEV-SNP disabled is allowed",
+			machine: &infrav1.AWSMachine{
+				Spec: infrav1.AWSMachineSpec{
+					InstanceType: "test",
+					EnclaveOptions: &infrav1.EnclaveOptions{
+						Enabled: aws.Bool(true),
+					},
+					CPUOptions: infrav1.CPUOptions{
+						ConfidentialCompute: infrav1.AWSConfidentialComputePolicyDisabled,
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "Nitro Enclaves disabled with AMD SEV-SNP enabled is allowed",
+			machine: &infrav1.AWSMachine{
+				Spec: infrav1.AWSMachineSpec{
+					InstanceType: "test",
+					EnclaveOptions: &infrav1.EnclaveOptions{
+						Enabled: aws.Bool(false),
+					},
+					CPUOptions: infrav1.CPUOptions{
+						ConfidentialCompute: infrav1.AWSConfidentialComputePolicySEVSNP,
+					},
+				},
+			},
+			wantErr: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

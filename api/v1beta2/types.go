@@ -336,6 +336,10 @@ type Instance struct {
 	// When omitted, this means no opinion and the AWS platform is left to choose a reasonable default.
 	// +optional
 	CPUOptions CPUOptions `json:"cpuOptions,omitempty,omitzero"`
+
+	// EnclaveOptions defines the options for Nitro Enclave support on the instance.
+	// +optional
+	EnclaveOptions *EnclaveOptions `json:"enclaveOptions,omitempty"`
 }
 
 // CapacityReservationPreference describes the preferred use of capacity reservations

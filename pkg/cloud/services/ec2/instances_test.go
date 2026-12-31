@@ -6420,6 +6420,233 @@ func TestCreateInstance(t *testing.T) {
 			},
 		},
 		{
+			name: "with nitro enclaves enabled",
+			machine: &clusterv1.Machine{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{"set": "node"},
+				},
+				Spec: clusterv1.MachineSpec{
+					Bootstrap: clusterv1.Bootstrap{
+						DataSecretName: ptr.To[string]("bootstrap-data"),
+					},
+				},
+			},
+			machineConfig: &infrav1.AWSMachineSpec{
+				AMI: infrav1.AMIReference{
+					ID: aws.String("abc"),
+				},
+				InstanceType: "m5.xlarge",
+				EnclaveOptions: &infrav1.EnclaveOptions{
+					Enabled: aws.Bool(true),
+				},
+			},
+			awsCluster: &infrav1.AWSCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test"},
+				Spec: infrav1.AWSClusterSpec{
+					NetworkSpec: infrav1.NetworkSpec{
+						Subnets: infrav1.Subnets{
+							infrav1.SubnetSpec{
+								ID:       "subnet-1",
+								IsPublic: false,
+							},
+						},
+						VPC: infrav1.VPCSpec{
+							ID: "vpc-test",
+						},
+					},
+				},
+				Status: infrav1.AWSClusterStatus{
+					Network: infrav1.NetworkStatus{
+						SecurityGroups: map[infrav1.SecurityGroupRole]infrav1.SecurityGroup{
+							infrav1.SecurityGroupControlPlane: {
+								ID: "1",
+							},
+							infrav1.SecurityGroupNode: {
+								ID: "2",
+							},
+							infrav1.SecurityGroupLB: {
+								ID: "3",
+							},
+						},
+						APIServerELB: infrav1.LoadBalancer{
+							DNSName: "test-apiserver.us-east-1.aws",
+						},
+					},
+				},
+			},
+			expect: func(m *mocks.MockEC2APIMockRecorder) {
+				m.
+					DescribeInstanceTypes(context.TODO(), gomock.Eq(&ec2.DescribeInstanceTypesInput{
+						InstanceTypes: []types.InstanceType{
+							types.InstanceTypeM5Xlarge,
+						},
+					})).
+					Return(&ec2.DescribeInstanceTypesOutput{
+						InstanceTypes: []types.InstanceTypeInfo{
+							{
+								ProcessorInfo: &types.ProcessorInfo{
+									SupportedArchitectures: []types.ArchitectureType{
+										types.ArchitectureTypeX8664,
+									},
+								},
+							},
+						},
+					}, nil)
+				m.
+					RunInstances(context.TODO(), gomock.Any()).
+					DoAndReturn(func(ctx context.Context, input *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+						if input.EnclaveOptions == nil || !aws.ToBool(input.EnclaveOptions.Enabled) {
+							t.Fatalf("expected nitro enclaves to be enabled, but got %+v", input.EnclaveOptions)
+						}
+						return &ec2.RunInstancesOutput{
+							Instances: []types.Instance{
+								{
+									State: &types.InstanceState{
+										Name: types.InstanceStateNamePending,
+									},
+									IamInstanceProfile: &types.IamInstanceProfile{
+										Arn: aws.String("arn:aws:iam::123456789012:instance-profile/foo"),
+									},
+									InstanceId:     aws.String("two"),
+									InstanceType:   types.InstanceTypeM5Xlarge,
+									SubnetId:       aws.String("subnet-1"),
+									ImageId:        aws.String("ami-1"),
+									RootDeviceName: aws.String("device-1"),
+									BlockDeviceMappings: []types.InstanceBlockDeviceMapping{
+										{
+											DeviceName: aws.String("device-1"),
+											Ebs: &types.EbsInstanceBlockDevice{
+												VolumeId: aws.String("volume-1"),
+											},
+										},
+									},
+									Placement: &types.Placement{
+										AvailabilityZone: &az,
+									},
+									EnclaveOptions: &types.EnclaveOptions{
+										Enabled: aws.Bool(true),
+									},
+								},
+							},
+						}, nil
+					})
+				m.
+					DescribeNetworkInterfaces(context.TODO(), gomock.Any()).
+					Return(&ec2.DescribeNetworkInterfacesOutput{
+						NetworkInterfaces: []types.NetworkInterface{},
+						NextToken:         nil,
+					}, nil)
+			},
+			check: func(instance *infrav1.Instance, err error) {
+				if err != nil {
+					t.Fatalf("did not expect error: %v", err)
+				}
+				if instance.EnclaveOptions == nil || !aws.ToBool(instance.EnclaveOptions.Enabled) {
+					t.Fatalf("expected instance to report nitro enclaves enabled, but got %+v", instance.EnclaveOptions)
+				}
+			},
+		},
+		{
+			name: "with nitro enclaves enabled on a local zone subnet",
+			machine: &clusterv1.Machine{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{"set": "node"},
+				},
+				Spec: clusterv1.MachineSpec{
+					Bootstrap: clusterv1.Bootstrap{
+						DataSecretName: ptr.To[string]("bootstrap-data"),
+					},
+				},
+			},
+			machineConfig: &infrav1.AWSMachineSpec{
+				AMI: infrav1.AMIReference{
+					ID: aws.String("abc"),
+				},
+				InstanceType: "m5.xlarge",
+				Subnet: &infrav1.AWSResourceReference{
+					ID: aws.String("subnet-edge"),
+				},
+				EnclaveOptions: &infrav1.EnclaveOptions{
+					Enabled: aws.Bool(true),
+				},
+			},
+			awsCluster: &infrav1.AWSCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test"},
+				Spec: infrav1.AWSClusterSpec{
+					NetworkSpec: infrav1.NetworkSpec{
+						Subnets: infrav1.Subnets{
+							infrav1.SubnetSpec{
+								ID:               "subnet-edge",
+								AvailabilityZone: "us-east-1-nyc-1a",
+								ZoneType:         ptr.To(infrav1.ZoneTypeLocalZone),
+							},
+						},
+						VPC: infrav1.VPCSpec{
+							ID: "vpc-test",
+						},
+					},
+				},
+				Status: infrav1.AWSClusterStatus{
+					Network: infrav1.NetworkStatus{
+						SecurityGroups: map[infrav1.SecurityGroupRole]infrav1.SecurityGroup{
+							infrav1.SecurityGroupControlPlane: {
+								ID: "1",
+							},
+							infrav1.SecurityGroupNode: {
+								ID: "2",
+							},
+							infrav1.SecurityGroupLB: {
+								ID: "3",
+							},
+						},
+						APIServerELB: infrav1.LoadBalancer{
+							DNSName: "test-apiserver.us-east-1.aws",
+						},
+					},
+				},
+			},
+			expect: func(m *mocks.MockEC2APIMockRecorder) {
+				m.
+					DescribeSubnets(context.TODO(), &ec2.DescribeSubnetsInput{
+						Filters: []types.Filter{
+							filter.EC2.SubnetStates(types.SubnetStatePending, types.SubnetStateAvailable),
+							{Name: aws.String("subnet-id"), Values: []string{"subnet-edge"}},
+						},
+					}).
+					Return(&ec2.DescribeSubnetsOutput{
+						Subnets: []types.Subnet{{
+							SubnetId:         aws.String("subnet-edge"),
+							AvailabilityZone: aws.String("us-east-1-nyc-1a"),
+						}},
+					}, nil)
+				m.
+					DescribeInstanceTypes(context.TODO(), gomock.Eq(&ec2.DescribeInstanceTypesInput{
+						InstanceTypes: []types.InstanceType{
+							types.InstanceTypeM5Xlarge,
+						},
+					})).
+					Return(&ec2.DescribeInstanceTypesOutput{
+						InstanceTypes: []types.InstanceTypeInfo{
+							{
+								ProcessorInfo: &types.ProcessorInfo{
+									SupportedArchitectures: []types.ArchitectureType{
+										types.ArchitectureTypeX8664,
+									},
+								},
+							},
+						},
+					}, nil)
+			},
+			check: func(instance *infrav1.Instance, err error) {
+				if err == nil {
+					t.Fatalf("expected an error for nitro enclaves on a local zone subnet")
+				}
+				if !strings.Contains(err.Error(), "Nitro Enclaves are not supported in Local Zones or Wavelength Zones") {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			},
+		},
+		{
 			name: "with nested virtualization enabled",
 			machine: &clusterv1.Machine{
 				ObjectMeta: metav1.ObjectMeta{
@@ -7451,6 +7678,51 @@ func TestGetInstanceCPUOptionsRequest(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			request := getInstanceCPUOptionsRequest(tc.cpuOptions)
+			g := NewWithT(t)
+			g.Expect(request).To(Equal(tc.expectedRequest))
+		})
+	}
+}
+
+func TestGetInstanceEnclaveOptionsRequest(t *testing.T) {
+	testCases := []struct {
+		name            string
+		enclaveOptions  *infrav1.EnclaveOptions
+		expectedRequest *types.EnclaveOptionsRequest
+	}{
+		{
+			name:            "with EnclaveOptions omitted",
+			enclaveOptions:  nil,
+			expectedRequest: nil,
+		},
+		{
+			name:            "with EnclaveOptions set but Enabled omitted",
+			enclaveOptions:  &infrav1.EnclaveOptions{},
+			expectedRequest: nil,
+		},
+		{
+			name: "with Enabled set to true",
+			enclaveOptions: &infrav1.EnclaveOptions{
+				Enabled: aws.Bool(true),
+			},
+			expectedRequest: &types.EnclaveOptionsRequest{
+				Enabled: aws.Bool(true),
+			},
+		},
+		{
+			name: "with Enabled set to false",
+			enclaveOptions: &infrav1.EnclaveOptions{
+				Enabled: aws.Bool(false),
+			},
+			expectedRequest: &types.EnclaveOptionsRequest{
+				Enabled: aws.Bool(false),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			request := getInstanceEnclaveOptionsRequest(tc.enclaveOptions)
 			g := NewWithT(t)
 			g.Expect(request).To(Equal(tc.expectedRequest))
 		})
