@@ -84,6 +84,20 @@ The CAPA controller requires service account credentials to provision ROSA HCP c
 
     **Note:** The `prefix` field has a maximum length of 4 characters.
 
+    Every account role, operator role and managed OIDC identity provider a `ROSARoleConfig` creates or adopts is tagged `rosa-role-config: <namespace>/<name>`, naming the `ROSARoleConfig` that owns it. An unmanaged OIDC provider is supplied by you and shared by design, so it is never tagged. A `ROSAOCMRoleConfig` is tracked the same way, through a `rosa-ocm-role-config` tag holding its name.
+
+    Each pass starts by reading those resources without changing anything. Ownership is decided for three sets as a whole — the account roles of a prefix, the operator roles of a prefix, and the OIDC provider — so a single role carrying the tag of a *different* resource puts its entire set in conflict. When that happens, everything found is still reported in the status and the resource still becomes ready — the roles exist, so anything referring to them can proceed — but the pass stops there: nothing is created, modified or tagged, including the sets that are not themselves in conflict. The clash is reported on a separate `OwnershipConflict` condition, which names each affected set along with the resource that settled it, and disappears once the conflict does:
+
+    ```shell
+    kubectl get rosaroleconfig role-config -n capa-system -o jsonpath='{.status.conditions[?(@.type=="OwnershipConflict")]}'
+    ```
+
+    Deleting a resource while this condition stands removes the custom resource only: every AWS resource is left exactly as it is, and the roles and OIDC provider that were preserved are recorded in a Kubernetes event on the way out.
+
+    A `ROSAOCMRoleConfig` is the one case that does not become ready on a conflict: if the role it found belongs to another resource *and* is not linked to the organization, linking it would mean completing and modifying a role this resource does not own, so it stops and reports `ROSAOCMRoleConfigReady=False` with reason `OwnershipConflict`. When the role is already linked, the organization is pointing at it as intended and the resource is ready.
+
+    **Note:** Ownership is identified by namespace and name only, so it distinguishes `ROSARoleConfig` resources *within one management cluster*. Two management clusters that apply the same manifest against the same AWS account compute the same owner value, and each will accept the other's roles as its own. Do not share an AWS account and role prefix between management clusters, or give the `ROSARoleConfig` a distinct namespace or name on each one.
+
     Optionally, you can set `trustPolicyExternalID` in `accountRoleConfig` to embed an `sts:ExternalId` condition in the installer and support role trust policies. This adds an additional layer of cross-account protection when OCM assumes those roles.
 
     ```shell
@@ -127,7 +141,7 @@ The CAPA controller requires service account credentials to provision ROSA HCP c
     Verify the `ROSARoleConfig` was successfully created. The status should contain the `accountRolesRef`, `oidcID`, `oidcProviderARN` and `operatorRolesRef`:
 
     ```shell
-    kubectl get rosaroleconfig role-config -o yaml
+    kubectl get rosaroleconfig role-config -n capa-system -o yaml
     ```
 
     Example expected status:
