@@ -45,6 +45,7 @@ import (
 	infrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/api/v1beta2"
 	expinfrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/exp/api/v1beta2"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/scope"
+	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/rosa"
 	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
 	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
 )
@@ -195,7 +196,7 @@ func TestROSANetworkReconciler_Reconcile(t *testing.T) {
 		req.NamespacedName = types.NamespacedName{Name: rosaNetwork.Name, Namespace: rosaNetwork.Namespace}
 		reqReconcile, errReconcile := reconciler.Reconcile(ctx, req)
 
-		g.Expect(reqReconcile.RequeueAfter).To(Equal(defaultRequeueInterval))
+		g.Expect(reqReconcile.RequeueAfter).To(Equal(rosa.DefaultRequeueInterval))
 		g.Expect(errReconcile).ToNot(HaveOccurred())
 
 		g.Eventually(func(g Gomega) {
@@ -230,7 +231,7 @@ func TestROSANetworkReconciler_Reconcile(t *testing.T) {
 		req.NamespacedName = types.NamespacedName{Name: rosaNetwork.Name, Namespace: rosaNetwork.Namespace}
 		reqReconcile, errReconcile := reconciler.Reconcile(ctx, req)
 
-		g.Expect(reqReconcile.RequeueAfter).To(Equal(defaultRequeueInterval))
+		g.Expect(reqReconcile.RequeueAfter).To(Equal(rosa.DefaultRequeueInterval))
 		g.Expect(errReconcile).ToNot(HaveOccurred())
 
 		g.Eventually(func(g Gomega) {
@@ -374,7 +375,7 @@ func TestROSANetworkReconciler_Reconcile(t *testing.T) {
 		req.NamespacedName = types.NamespacedName{Name: nameDeleted, Namespace: rosaNetworkDeleted.Namespace}
 		reqReconcile, errReconcile := reconciler.Reconcile(ctx, req)
 
-		g.Expect(reqReconcile.RequeueAfter).To(Equal(defaultRequeueInterval))
+		g.Expect(reqReconcile.RequeueAfter).To(Equal(rosa.DefaultRequeueInterval))
 		g.Expect(errReconcile).NotTo(HaveOccurred())
 
 		g.Eventually(func(g Gomega) {
@@ -409,7 +410,7 @@ func TestROSANetworkReconciler_Reconcile(t *testing.T) {
 		req.NamespacedName = types.NamespacedName{Name: nameDeleted, Namespace: rosaNetworkDeleted.Namespace}
 		reqReconcile, errReconcile := reconciler.Reconcile(ctx, req)
 
-		g.Expect(reqReconcile.RequeueAfter).To(Equal(defaultRequeueInterval))
+		g.Expect(reqReconcile.RequeueAfter).To(Equal(rosa.DefaultRequeueInterval))
 		g.Expect(errReconcile).NotTo(HaveOccurred())
 	})
 

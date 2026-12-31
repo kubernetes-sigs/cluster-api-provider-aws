@@ -303,7 +303,7 @@ func TestRosaMachinePoolReconcile(t *testing.T) {
 					ID:    rosaMachinePool(0).Spec.NodePoolName,
 				},
 			},
-			result: ctrl.Result{RequeueAfter: defaultRequeueInterval},
+			result: ctrl.Result{RequeueAfter: rosa.DefaultRequeueInterval},
 			expect: func(m *mocks.MockOCMClientMockRecorder) {
 				m.GetNodePool(gomock.Any(), gomock.Any()).DoAndReturn(func(clusterId string, nodePoolID string) (*cmv1.NodePool, bool, error) {
 					return nil, false, nil
@@ -338,7 +338,7 @@ func TestRosaMachinePoolReconcile(t *testing.T) {
 					Replicas: 0,
 				},
 			},
-			result: ctrl.Result{RequeueAfter: defaultRequeueInterval},
+			result: ctrl.Result{RequeueAfter: rosa.DefaultRequeueInterval},
 			expect: func(m *mocks.MockOCMClientMockRecorder) {
 				m.GetNodePool(gomock.Any(), gomock.Any()).DoAndReturn(func(clusterId string, nodePoolID string) (*cmv1.NodePool, bool, error) {
 					nodePoolBuilder := nodePoolBuilder(rosaMachinePool(1).Spec, ownerMachinePool(1).Spec, rosacontrolplanev1.Stable, "")
@@ -457,7 +457,7 @@ func TestRosaMachinePoolReconcile(t *testing.T) {
 					ID:    rosaMachinePool(3).Spec.NodePoolName,
 				},
 			},
-			result: ctrl.Result{RequeueAfter: defaultRequeueInterval},
+			result: ctrl.Result{RequeueAfter: rosa.DefaultRequeueInterval},
 			expect: func(m *mocks.MockOCMClientMockRecorder) {
 				m.GetNodePool(gomock.Any(), gomock.Any()).DoAndReturn(func(clusterId string, nodePoolID string) (*cmv1.NodePool, bool, error) {
 					return nil, false, nil
@@ -605,7 +605,7 @@ func TestRosaMachinePoolReconcile(t *testing.T) {
 					Replicas: 0,
 				},
 			},
-			result: ctrl.Result{RequeueAfter: defaultRequeueInterval},
+			result: ctrl.Result{RequeueAfter: rosa.DefaultRequeueInterval},
 			expect: func(m *mocks.MockOCMClientMockRecorder) {
 				longMessage := fmt.Sprintf("CreateInProgress: %s", strings.Repeat("VPC creation details...", 50))
 				g.Expect(len(longMessage)).To(BeNumerically(">", 256), "precondition: longMessage must exceed 256 bytes")
@@ -962,6 +962,185 @@ func TestRosaMachinePoolReconcile(t *testing.T) {
 			cleanupObject(g, obj)
 		}
 		mockCtrl.Finish()
+	})
+
+	t.Run("Paused condition change requeues after rosa.ConditionRequeueInterval", func(t *testing.T) {
+		g := NewWithT(t)
+		index := 10
+		recorder := record.NewFakeRecorder(10)
+		ctx := context.TODO()
+
+		// Create a non-paused Cluster, MachinePool, and ROSAMachinePool
+		cluster := ownerCluster(index)
+		machinePool := ownerMachinePool(index)
+		rmp := rosaMachinePool(index)
+
+		// Set OwnerReferences on ROSAMachinePool pointing to the MachinePool
+		rmp.OwnerReferences = []metav1.OwnerReference{
+			{
+				Name:       machinePool.Name,
+				UID:        machinePool.UID,
+				Kind:       "MachinePool",
+				APIVersion: clusterv1.GroupVersion.String(),
+			},
+		}
+
+		objects := []client.Object{cluster, machinePool, rmp}
+		for _, obj := range objects {
+			createObject(g, obj, ns.Name)
+		}
+		defer func() {
+			for _, obj := range objects {
+				cleanupObject(g, obj)
+			}
+		}()
+
+		// Wait until every object Reconcile reads before the paused gate is visible in the cache:
+		// the ROSAMachinePool, its owner MachinePool, and the Cluster referenced by the MachinePool's cluster-name label.
+		g.Eventually(func() error {
+			return testEnv.Get(ctx, client.ObjectKey{Name: rmp.Name, Namespace: ns.Name}, rmp)
+		}, time.Second*5).Should(Succeed())
+		g.Eventually(func() error {
+			return testEnv.Get(ctx, client.ObjectKey{Name: machinePool.Name, Namespace: ns.Name}, machinePool)
+		}, time.Second*5).Should(Succeed())
+		g.Eventually(func() error {
+			return testEnv.Get(ctx, client.ObjectKey{Name: cluster.Name, Namespace: ns.Name}, cluster)
+		}, time.Second*5).Should(Succeed())
+
+		// Create a reconciler with a NewOCMClient sentinel that tracks calls and returns error
+		ocmClientCalled := false
+
+		r := ROSAMachinePoolReconciler{
+			Recorder:         recorder,
+			WatchFilterValue: "",
+			Client:           testEnv,
+			NewOCMClient: func(ctx context.Context, rosaScope *scope.ROSAControlPlaneScope) (rosa.OCMClient, error) {
+				ocmClientCalled = true
+				return nil, fmt.Errorf("sentinel error - should not be called during paused gate")
+			},
+		}
+
+		// Call Reconcile
+		result, errReconcile := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rmp)})
+
+		// Assert: err == nil, result == ctrl.Result{RequeueAfter: rosa.ConditionRequeueInterval}, ocmClientCalled == false
+		g.Expect(errReconcile).To(BeNil())
+		g.Expect(result).To(Equal(ctrl.Result{RequeueAfter: rosa.ConditionRequeueInterval}))
+		g.Expect(ocmClientCalled).To(BeFalse())
+
+		// Assert (via Eventually): ROSAMachinePool has Paused condition set to False/NotPaused
+		g.Eventually(func() error {
+			updatedRmp := &expinfrav1.ROSAMachinePool{}
+			if err := testEnv.Get(ctx, client.ObjectKey{Name: rmp.Name, Namespace: ns.Name}, updatedRmp); err != nil {
+				return err
+			}
+			pausedCond := v1beta1conditions.Get(updatedRmp, clusterv1beta1.PausedV1Beta2Condition)
+			if pausedCond == nil {
+				return fmt.Errorf("Paused condition not found")
+			}
+			if pausedCond.Status != corev1.ConditionFalse {
+				return fmt.Errorf("expected Paused condition status False, got %s", pausedCond.Status)
+			}
+			if pausedCond.Reason != clusterv1beta1.NotPausedV1Beta2Reason {
+				return fmt.Errorf("expected Paused condition reason %s, got %s", clusterv1beta1.NotPausedV1Beta2Reason, pausedCond.Reason)
+			}
+			return nil
+		}, time.Second*5).Should(Succeed())
+	})
+
+	t.Run("Paused cluster returns early without building the OCM client", func(t *testing.T) {
+		g := NewWithT(t)
+		index := 11
+		recorder := record.NewFakeRecorder(10)
+		ctx := context.TODO()
+
+		// Create a paused Cluster, MachinePool, and ROSAMachinePool. No ROSAControlPlane is needed
+		// because Reconcile returns at the paused gate before reading it.
+		cluster := ownerCluster(index)
+		cluster.Spec.Paused = ptr.To(true)
+		machinePool := ownerMachinePool(index)
+		rmp := rosaMachinePool(index)
+
+		// Set OwnerReferences on ROSAMachinePool pointing to the MachinePool
+		rmp.OwnerReferences = []metav1.OwnerReference{
+			{
+				Name:       machinePool.Name,
+				UID:        machinePool.UID,
+				Kind:       "MachinePool",
+				APIVersion: clusterv1.GroupVersion.String(),
+			},
+		}
+
+		objects := []client.Object{cluster, machinePool, rmp}
+		for _, obj := range objects {
+			createObject(g, obj, ns.Name)
+		}
+		defer func() {
+			for _, obj := range objects {
+				cleanupObject(g, obj)
+			}
+		}()
+
+		// Wait until every object Reconcile reads before the paused gate is visible in the cache:
+		// the ROSAMachinePool, its owner MachinePool, and the Cluster referenced by the MachinePool's cluster-name label.
+		g.Eventually(func() error {
+			return testEnv.Get(ctx, client.ObjectKey{Name: rmp.Name, Namespace: ns.Name}, rmp)
+		}, time.Second*5).Should(Succeed())
+		g.Eventually(func() error {
+			return testEnv.Get(ctx, client.ObjectKey{Name: machinePool.Name, Namespace: ns.Name}, machinePool)
+		}, time.Second*5).Should(Succeed())
+		g.Eventually(func() error {
+			return testEnv.Get(ctx, client.ObjectKey{Name: cluster.Name, Namespace: ns.Name}, cluster)
+		}, time.Second*5).Should(Succeed())
+
+		// Create a reconciler with a NewOCMClient sentinel that tracks calls and returns error
+		ocmClientCalled := false
+
+		r := ROSAMachinePoolReconciler{
+			Recorder:         recorder,
+			WatchFilterValue: "",
+			Client:           testEnv,
+			NewOCMClient: func(ctx context.Context, rosaScope *scope.ROSAControlPlaneScope) (rosa.OCMClient, error) {
+				ocmClientCalled = true
+				return nil, fmt.Errorf("sentinel error - should not be called during paused gate")
+			},
+		}
+
+		// Call Reconcile
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(rmp)}
+		result, errReconcile := r.Reconcile(ctx, req)
+
+		// Assert: err == nil, result == ctrl.Result{}, ocmClientCalled == false
+		g.Expect(errReconcile).To(BeNil())
+		g.Expect(result).To(Equal(ctrl.Result{}))
+		g.Expect(ocmClientCalled).To(BeFalse())
+
+		// Assert (via Eventually): ROSAMachinePool has Paused condition set to True/PausedV1Beta2Reason
+		g.Eventually(func() error {
+			updatedRmp := &expinfrav1.ROSAMachinePool{}
+			if err := testEnv.Get(ctx, client.ObjectKey{Name: rmp.Name, Namespace: ns.Name}, updatedRmp); err != nil {
+				return err
+			}
+			pausedCond := v1beta1conditions.Get(updatedRmp, clusterv1beta1.PausedV1Beta2Condition)
+			if pausedCond == nil {
+				return fmt.Errorf("Paused condition not found")
+			}
+			if pausedCond.Status != corev1.ConditionTrue {
+				return fmt.Errorf("expected Paused condition status True, got %s", pausedCond.Status)
+			}
+			if pausedCond.Reason != clusterv1beta1.PausedV1Beta2Reason {
+				return fmt.Errorf("expected Paused condition reason %s, got %s", clusterv1beta1.PausedV1Beta2Reason, pausedCond.Reason)
+			}
+			return nil
+		}, time.Second*5).Should(Succeed())
+
+		// Call Reconcile again with the Paused condition already cached and unchanged. Without the
+		// isPaused check, this call would go past the gate and build the scope and clients.
+		result, errReconcile = r.Reconcile(ctx, req)
+
+		g.Expect(errReconcile).To(BeNil())
+		g.Expect(result).To(Equal(ctrl.Result{}))
+		g.Expect(ocmClientCalled).To(BeFalse())
 	})
 }
 

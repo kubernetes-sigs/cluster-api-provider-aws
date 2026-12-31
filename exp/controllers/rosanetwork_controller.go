@@ -45,6 +45,7 @@ import (
 	expinfrav1 "sigs.k8s.io/cluster-api-provider-aws/v2/exp/api/v1beta2"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/scope"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/logger"
+	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/rosa"
 	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
 	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
 	"sigs.k8s.io/cluster-api/util/predicates"
@@ -169,12 +170,12 @@ func (r *ROSANetworkReconciler) reconcileNormal(ctx context.Context, rosaNetScop
 			expinfrav1.ROSANetworkCreatingReason,
 			clusterv1beta1.ConditionSeverityInfo,
 			"")
-		return ctrl.Result{RequeueAfter: defaultRequeueInterval}, nil
+		return ctrl.Result{RequeueAfter: rosa.DefaultRequeueInterval}, nil
 	}
 	// The cloudformation stack already exists
 	if err := r.updateROSANetworkResources(ctx, rosaNetScope.ROSANetwork, awsClient); err != nil {
 		rosaNetScope.Info("error fetching CF stack resources: %w", err)
-		return ctrl.Result{RequeueAfter: defaultRequeueInterval}, nil
+		return ctrl.Result{RequeueAfter: rosa.DefaultRequeueInterval}, nil
 	}
 
 	switch cfStack.StackStatus {
@@ -185,7 +186,7 @@ func (r *ROSANetworkReconciler) reconcileNormal(ctx context.Context, rosaNetScop
 			expinfrav1.ROSANetworkCreatingReason,
 			clusterv1beta1.ConditionSeverityInfo,
 			"")
-		return ctrl.Result{RequeueAfter: defaultRequeueInterval}, nil
+		return ctrl.Result{RequeueAfter: rosa.DefaultRequeueInterval}, nil
 	case cloudformationtypes.StackStatusCreateComplete: // Create complete
 		if err := r.parseSubnets(rosaNetScope.ROSANetwork, awsClient); err != nil {
 			return ctrl.Result{}, fmt.Errorf("parsing stack subnets failed: %w", err)
@@ -220,12 +221,12 @@ func (r *ROSANetworkReconciler) reconcileDelete(ctx context.Context, rosaNetScop
 	if cfStack != nil { // The CF stack still exists
 		if err := r.updateROSANetworkResources(ctx, rosaNetScope.ROSANetwork, awsClient); err != nil {
 			rosaNetScope.Info("error fetching CF stack resources: %w", err)
-			return ctrl.Result{RequeueAfter: defaultRequeueInterval}, nil
+			return ctrl.Result{RequeueAfter: rosa.DefaultRequeueInterval}, nil
 		}
 
 		switch cfStack.StackStatus {
 		case cloudformationtypes.StackStatusDeleteInProgress: // Deletion in progress
-			return ctrl.Result{RequeueAfter: defaultRequeueInterval}, nil
+			return ctrl.Result{RequeueAfter: rosa.DefaultRequeueInterval}, nil
 		case cloudformationtypes.StackStatusDeleteFailed: // Deletion failed
 			v1beta1conditions.MarkFalse(rosaNetScope.ROSANetwork,
 				expinfrav1.ROSANetworkReadyCondition,
@@ -249,7 +250,7 @@ func (r *ROSANetworkReconciler) reconcileDelete(ctx context.Context, rosaNetScop
 				expinfrav1.ROSANetworkDeletingReason,
 				clusterv1beta1.ConditionSeverityInfo,
 				"")
-			return ctrl.Result{RequeueAfter: defaultRequeueInterval}, nil
+			return ctrl.Result{RequeueAfter: rosa.DefaultRequeueInterval}, nil
 		}
 	} else {
 		controllerutil.RemoveFinalizer(rosaNetScope.ROSANetwork, expinfrav1.ROSANetworkFinalizer)
