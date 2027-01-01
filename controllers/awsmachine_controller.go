@@ -24,7 +24,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/blang/semver"
-	ignTypes "github.com/coreos/ignition/config/v2_3/types"
 	ignV3Types "github.com/coreos/ignition/v2/config/v3_4/types"
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
@@ -58,6 +57,7 @@ import (
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/services/secretsmanager"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/services/ssm"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/cloud/services/userdata"
+	ignTypes "sigs.k8s.io/cluster-api-provider-aws/v2/pkg/ignition"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/pkg/logger"
 	otel "sigs.k8s.io/cluster-api-provider-aws/v2/pkg/otel/tracing"
 	"sigs.k8s.io/cluster-api-provider-aws/v2/util/paused"
